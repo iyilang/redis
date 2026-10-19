@@ -1,0 +1,12 @@
+# `redis/deferred` is what `tools/deferred` writes from `redis/commands`:
+# a command added to one and not the other fails here. The fix is
+# `iyi run tools/write_deferred.iyi`.
+module redis/deferred_test
+
+import tools/deferred::{render}
+
+test "redis/deferred.iyi is up to date" do
+  expected = render(File.read("redis/commands.iyi"))
+  actual = File.read("redis/deferred.iyi")
+  assert expected == actual, "redis/deferred.iyi is stale: run `iyi run tools/write_deferred.iyi`"
+end

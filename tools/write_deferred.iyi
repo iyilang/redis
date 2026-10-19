@@ -1,0 +1,8 @@
+# Writes `redis/deferred.iyi` from `redis/commands.iyi`. Run from the
+# project's root: `iyi run tools/write_deferred.iyi`.
+module tools/write_deferred
+
+import tools/deferred::{render}
+
+File.write("redis/deferred.iyi", render(File.read("redis/commands.iyi")))
+puts "wrote redis/deferred.iyi"
