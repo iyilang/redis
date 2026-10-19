@@ -1,0 +1,161 @@
+# RESP read and written over memory, with no server.
+module redis/stream_test
+
+import redis/errors::{CommandError, ConnectionError}
+import redis/stream::{Stream, Transport}
+import redis/value::{Value}
+
+# Bytes in memory, read in chunks of at most *chunk* bytes so that values
+# cross the stream's buffer boundaries; what is written is kept.
+class MemoryTransport < Transport
+  getter written : String = ""
+  @input : String
+  @pos = 0
+  @chunk : Int32
+  @closed = false
+
+  def initialize(@input : String, @chunk : Int32 = 1 << 20)
+  end
+
+  def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+    left = @input.bytesize - @pos
+    take = count
+    take = left if take > left
+    take = @chunk if take > @chunk
+    buffer.copy_from(@input.to_unsafe + @pos, take)
+    @pos += take
+    take
+  end
+
+  def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+    @written += String.new(count) { |target| target.copy_from(buffer, count) }
+    nil
+  end
+
+  def close : Nil
+    @closed = true
+  end
+
+  def closed? : Bool
+    @closed
+  end
+
+  def timeouts(read_ms : Int32?, write_ms : Int32?) : Nil
+  end
+end
+
+def read_all(input : String, chunk : Int32 = 1 << 20) : Array(Value | ConnectionError)
+  stream = Stream.new(MemoryTransport.new(input, chunk))
+  values = [] of Value | ConnectionError
+  while true
+    value = stream.read_value
+    values << value
+    break if value.is_a?(ConnectionError)
+  end
+  values
+end
+
+test "writes a command as an array of bulk strings" do
+  transport = MemoryTransport.new("")
+  stream = Stream.new(transport)
+  stream.write_command(["SET", "key", "héllo"])
+  assert_eq "", transport.written
+  stream.flush.or_panic
+  assert_eq "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$6\r\nhéllo\r\n", transport.written
+end
+
+test "rewinding forgets what was written after the mark, unsent" do
+  transport = MemoryTransport.new("")
+  stream = Stream.new(transport)
+  stream.write_command(["PING"])
+  mark = stream.mark
+  stream.write_command(["MULTI"])
+  stream.rewind_to(mark)
+  stream.flush.or_panic
+  assert_eq "*1\r\n$4\r\nPING\r\n", transport.written
+end
+
+test "a command larger than the buffer is written whole" do
+  transport = MemoryTransport.new("")
+  stream = Stream.new(transport)
+  big = "x" * 40000
+  stream.write_command(["SET", "k", big])
+  stream.flush.or_panic
+  assert_eq "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$40000\r\n#{big}\r\n", transport.written
+end
+
+[1 << 20, 1, 3].each do |chunk|
+  test "reads every RESP2 type, #{chunk} bytes at a time" do
+    input = "+OK\r\n" \
+            ":-42\r\n" \
+            "$5\r\nhe\r\no\r\n" \
+            "$0\r\n\r\n" \
+            "$-1\r\n" \
+            "*-1\r\n" \
+            "*3\r\n:1\r\n*1\r\n$1\r\na\r\n-ERR inner\r\n" \
+            "-WRONGTYPE Operation against a key\r\n"
+    values = read_all(input, chunk)
+    assert_eq 9, values.size
+    assert_eq "OK", values[0]
+    assert_eq -42_i64, values[1]
+    assert_eq "he\r\no", values[2]
+    assert_eq "", values[3]
+    assert_nil values[4]
+    assert_nil values[5]
+    array = values[6]
+    assert array.is_a?(Array(Value)), array.inspect
+    if array.is_a?(Array(Value))
+      assert_eq 3, array.size
+      assert_eq 1_i64, array[0]
+      assert_eq ["a"] of Value, array[1]
+      inner = array[2]
+      assert inner.is_a?(CommandError), inner.inspect
+      assert_eq "ERR", inner.as(CommandError).kind
+    end
+    error = values[7]
+    assert error.is_a?(CommandError), error.inspect
+    if error.is_a?(CommandError)
+      assert_eq "WRONGTYPE", error.kind
+      assert_eq "WRONGTYPE Operation against a key", error.message
+    end
+    ended = values[8]
+    assert ended.is_a?(ConnectionError), ended.inspect
+    assert_eq "the server closed the connection", ended.as(ConnectionError).message
+  end
+end
+
+test "a simple string longer than the buffer" do
+  long = "y" * 20000
+  values = read_all("+#{long}\r\n:1\r\n", 7000)
+  assert_eq long, values[0]
+  assert_eq 1_i64, values[1]
+end
+
+test "reads RESP3's types as RESP2's shapes" do
+  input = "_\r\n" \
+          "#t\r\n" \
+          ",3.14\r\n" \
+          "(12345678901234567890\r\n" \
+          "=8\r\ntxt:abcd\r\n" \
+          "%1\r\n+k\r\n:2\r\n" \
+          "~1\r\n+m\r\n" \
+          "|1\r\n+ttl\r\n:3\r\n+after\r\n" \
+          "!8\r\nERR blob\r\n"
+  values = read_all(input)
+  assert_nil values[0]
+  assert_eq 1_i64, values[1]
+  assert_eq "3.14", values[2]
+  assert_eq "12345678901234567890", values[3]
+  assert_eq "abcd", values[4]
+  assert_eq ["k", 2_i64] of Value, values[5]
+  assert_eq ["m"] of Value, values[6]
+  assert_eq "after", values[7]
+  assert_eq "ERR blob", values[8].as(CommandError).message
+end
+
+test "malformed replies are connection errors" do
+  assert_eq "protocol error: a reply cannot start with byte 63", read_all("?\r\n")[0].as(ConnectionError).message
+  assert_eq "protocol error: \"x\" is not an integer", read_all(":x\r\n")[0].as(ConnectionError).message
+  assert_eq "protocol error: a bulk string not ended by CRLF", read_all("$1\r\nab\r\n")[0].as(ConnectionError).message
+  assert_eq "the server closed the connection", read_all("$5\r\nab")[0].as(ConnectionError).message
+end

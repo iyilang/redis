@@ -1,0 +1,416 @@
+# RESP over a byte transport: a buffered stream that writes commands as
+# arrays of bulk strings and reads replies as `Value`s.
+#
+# https://redis.io/docs/latest/develop/reference/protocol-spec/
+module redis/stream
+
+import std/text
+import std/slice::{Bytes}
+import std/socket::{IyiSocket, SocketError}
+import std/tls::{TlsClient, TlsError}
+import redis/errors::{CommandError, ConnectionError}
+import redis/value::{Value}
+
+# Where a stream's bytes come from and go to: a socket, a TLS session, or,
+# in a test, memory.
+pub abstract class Transport
+  # At most *count* bytes into *buffer*, at least one; 0 when the peer has
+  # closed its end.
+  abstract def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+
+  # All *count* bytes at *buffer*.
+  abstract def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+
+  abstract def close : Nil
+
+  abstract def closed? : Bool
+
+  # Bounds a read's and a write's wait, in milliseconds; nil waits as long
+  # as it takes. A read past its bound fails the connection.
+  abstract def timeouts(read_ms : Int32?, write_ms : Int32?) : Nil
+end
+
+# A plain TCP or Unix socket.
+pub class SocketTransport < Transport
+  getter socket : IyiSocket
+
+  def initialize(@socket : IyiSocket)
+  end
+
+  def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+    return ConnectionError.new("the connection is closed") if @socket.closed?
+    case n = @socket.read(buffer, count)
+    in Int32       then n
+    in SocketError then ConnectionError.new("cannot read from Redis: #{n.message}")
+    in Cancelled   then ConnectionError.new("the read from Redis was cancelled")
+    end
+  end
+
+  def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+    return ConnectionError.new("the connection is closed") if @socket.closed?
+    case n = @socket.write(buffer, count)
+    in Int32       then nil
+    in SocketError then ConnectionError.new("cannot write to Redis: #{n.message}")
+    in Cancelled   then ConnectionError.new("the write to Redis was cancelled")
+    end
+  end
+
+  def close : Nil
+    @socket.close unless @socket.closed?
+  end
+
+  def closed? : Bool
+    @socket.closed?
+  end
+
+  def timeouts(read_ms : Int32?, write_ms : Int32?) : Nil
+    @socket.read_timeout_ms = read_ms
+    @socket.write_timeout_ms = write_ms
+    nil
+  end
+end
+
+# A TLS session, for `rediss://`. A record holds more than a read may ask
+# for, so what is left of one waits here for the next read.
+pub class TlsTransport < Transport
+  getter tls : TlsClient
+  @left : String = ""
+  @left_pos : Int32 = 0
+
+  def initialize(@tls : TlsClient)
+  end
+
+  def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+    if @left_pos >= @left.bytesize
+      return ConnectionError.new("the connection is closed") if @tls.closed?
+      chunk = @tls.read
+      return ConnectionError.new("cannot read from Redis: #{chunk.to_s}") if chunk.is_a?(TlsError)
+      return 0 if chunk.empty?
+      @left = chunk
+      @left_pos = 0
+    end
+    take = @left.bytesize - @left_pos
+    take = count if take > count
+    buffer.copy_from(@left.to_unsafe + @left_pos, take)
+    @left_pos += take
+    take
+  end
+
+  def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+    return ConnectionError.new("the connection is closed") if @tls.closed?
+    sent = @tls.write(String.new(count) { |target| target.copy_from(buffer, count) })
+    return ConnectionError.new("cannot write to Redis: #{sent.to_s}") if sent.is_a?(TlsError)
+    nil
+  end
+
+  def close : Nil
+    @tls.close unless @tls.closed?
+  end
+
+  def closed? : Bool
+    @tls.closed?
+  end
+
+  def timeouts(read_ms : Int32?, write_ms : Int32?) : Nil
+    @tls.read_timeout_ms = read_ms
+    @tls.write_timeout_ms = write_ms
+    nil
+  end
+end
+
+# A buffered RESP stream over a transport. Commands collect in memory until
+# `flush`; replies are read a value at a time.
+pub class Stream
+  BUFFER_SIZE = 16384
+
+  @transport : Transport
+  @rbuf : Bytes
+  @rpos = 0
+  @rlen = 0
+  @wbuf : Bytes
+  @wlen = 0
+  # The buffer `flush` swaps in while it sends the other, so that a task
+  # writing meanwhile neither overwrites the bytes being sent nor has its
+  # own sent twice.
+  @spare : Bytes
+  # The bytes of a line that ran past the end of the read buffer.
+  @line : Bytes
+  # One token: the task holding it sends. A subscription's reader and a
+  # task that unsubscribes may both write.
+  @send_lock : Channel(Nil)
+
+  def initialize(@transport : Transport)
+    @rbuf = Bytes.new(BUFFER_SIZE)
+    @wbuf = Bytes.new(BUFFER_SIZE)
+    @spare = Bytes.new(BUFFER_SIZE)
+    @line = Bytes.new(64)
+    @send_lock = Channel(Nil).new(1)
+    @send_lock.put_now(nil)
+  end
+
+  def transport : Transport
+    @transport
+  end
+
+  def close : Nil
+    @transport.close
+  end
+
+  def closed? : Bool
+    @transport.closed?
+  end
+
+  # See `Transport#timeouts`.
+  def timeouts(read_ms : Int32?, write_ms : Int32?) : Nil
+    @transport.timeouts(read_ms, write_ms)
+  end
+
+  # ------------------------------------------------------------- writing
+
+  # Appends *command* as RESP: an array of bulk strings.
+  def write_command(command : Array(String)) : Nil
+    write_header('*', command.size)
+    command.each do |arg|
+      write_header('$', arg.bytesize)
+      write(arg.to_unsafe, arg.bytesize)
+      write_crlf
+    end
+  end
+
+  # How many bytes are written and not yet sent: a place to `rewind_to`.
+  def mark : Int32
+    @wlen
+  end
+
+  # Forgets what was written after *mark*, unsent.
+  def rewind_to(mark : Int32) : Nil
+    @wlen = mark if mark < @wlen
+  end
+
+  # Sends what was written. A failure closes the stream: what reached the
+  # server is not known.
+  def flush : Nil | ConnectionError
+    return nil if @wlen == 0
+    taken = @send_lock.receive
+    return ConnectionError.new("the write to Redis was cancelled") unless taken.nil?
+    # another task's flush may have sent these bytes while this one waited
+    if @wlen == 0
+      @send_lock.put_now(nil)
+      return nil
+    end
+    data = @wbuf
+    size = @wlen
+    @wbuf = @spare
+    @wlen = 0
+    result = @transport.write(data.to_unsafe, size)
+    # a buffer grown for a large command is let go after its send
+    @spare = data.size > BUFFER_SIZE ? Bytes.new(BUFFER_SIZE) : data
+    @send_lock.put_now(nil)
+    close if result.is_a?(ConnectionError)
+    result
+  end
+
+  private def write_header(marker : Char, count : Int32) : Nil
+    digits = count.to_s
+    reserve(digits.bytesize + 3)
+    @wbuf[@wlen] = marker.ord.to_u8
+    @wlen += 1
+    write(digits.to_unsafe, digits.bytesize)
+    write_crlf
+  end
+
+  private def write_crlf : Nil
+    reserve(2)
+    @wbuf[@wlen] = 13_u8
+    @wbuf[@wlen + 1] = 10_u8
+    @wlen += 2
+  end
+
+  private def write(source : Pointer(UInt8), count : Int32) : Nil
+    reserve(count)
+    (@wbuf.to_unsafe + @wlen).copy_from(source, count)
+    @wlen += count
+  end
+
+  private def reserve(count : Int32) : Nil
+    return if @wlen + count <= @wbuf.size
+    size = @wbuf.size * 2
+    while size < @wlen + count
+      size *= 2
+    end
+    bigger = Bytes.new(size)
+    bigger.to_unsafe.copy_from(@wbuf.to_unsafe, @wlen)
+    @wbuf = bigger
+  end
+
+  # ------------------------------------------------------------- reading
+
+  # The next reply. A server error reply is a `CommandError` value, at the
+  # top or inside an array; a failed or malformed stream is a
+  # `ConnectionError`, and closes the stream, which is out of step with the
+  # server after one.
+  #
+  # RESP3's types, which a server sends only after `HELLO 3`, are read as
+  # the RESP2 shapes closest to them: null as nil, a boolean as 1 or 0, a
+  # double, a big number and verbatim text as strings, a map as a flat
+  # array of keys and values, a set and a push as arrays. Attributes are
+  # skipped.
+  def read_value : Value | ConnectionError
+    value = parse_value
+    close if value.is_a?(ConnectionError)
+    value
+  end
+
+  private def parse_value : Value | ConnectionError
+    marker = read_byte!
+    case marker
+    when '+'.ord, '('.ord, ','.ord
+      read_line
+    when '-'.ord
+      CommandError.new(read_line!)
+    when ':'.ord
+      read_integer
+    when '$'.ord
+      read_bulk
+    when '='.ord
+      text = read_bulk!
+      # `txt:` or `mkd:`, the format, before the text
+      text.is_a?(String) && text.bytesize >= 4 ? text[4, text.bytesize - 4] : text
+    when '!'.ord
+      text = read_bulk!
+      CommandError.new(text.is_a?(String) ? text : "")
+    when '*'.ord, '~'.ord, '>'.ord
+      read_array(1)
+    when '%'.ord
+      read_array(2)
+    when '_'.ord
+      read_line!
+      nil
+    when '#'.ord
+      read_line! == "t" ? 1_i64 : 0_i64
+    when '|'.ord
+      read_array(2)!
+      parse_value
+    else
+      ConnectionError.new("protocol error: a reply cannot start with byte #{marker}")
+    end
+  end
+
+  private def read_integer : Int64 | ConnectionError
+    line = read_line!
+    line.to_i64? || ConnectionError.new("protocol error: #{line.inspect} is not an integer")
+  end
+
+  private def read_bulk : String? | ConnectionError
+    size = read_integer!
+    return nil if size < 0
+    return ConnectionError.new("protocol error: a bulk string of #{size} bytes") if size > 2147483647_i64
+    count = size.to_i32
+    if @rlen - @rpos >= count
+      # the common case: the whole string is in the buffer
+      text = String.new(count) { |target| target.copy_from(@rbuf.to_unsafe + @rpos, count) }
+      @rpos += count
+    else
+      # Read into bytes the collector knows, then copy: a string being
+      # made is not one yet, and a read through TLS allocates, so the
+      # collector may run while it is being filled.
+      bytes = Bytes.new(count)
+      read_fully(bytes.to_unsafe, count)!
+      text = String.new(count) { |target| target.copy_from(bytes.to_unsafe, count) }
+    end
+    expect_crlf!
+    text
+  end
+
+  # An array of `count` elements each `per` replies long (a map's entries
+  # are two), flattened.
+  private def read_array(per : Int32) : Array(Value)? | ConnectionError
+    size = read_integer!
+    return nil if size < 0
+    return ConnectionError.new("protocol error: an array of #{size} elements") if size * per > 2147483647_i64
+    count = (size * per).to_i32
+    values = Array(Value).new(count)
+    count.times do
+      value = parse_value
+      return value if value.is_a?(ConnectionError)
+      values << value
+    end
+    values
+  end
+
+  private def read_byte : UInt8 | ConnectionError
+    fill!
+    byte = @rbuf[@rpos]
+    @rpos += 1
+    byte
+  end
+
+  private def expect_crlf : Nil | ConnectionError
+    cr = read_byte!
+    lf = read_byte!
+    return nil if cr == 13_u8 && lf == 10_u8
+    ConnectionError.new("protocol error: a bulk string not ended by CRLF")
+  end
+
+  # The bytes up to the next CRLF, which is taken and not answered.
+  private def read_line : String | ConnectionError
+    fill!
+    # the common case: the whole line is in the buffer
+    i = @rpos
+    while i + 1 < @rlen
+      if @rbuf[i] == 13_u8 && @rbuf[i + 1] == 10_u8
+        line = String.new(i - @rpos) { |target| target.copy_from(@rbuf.to_unsafe + @rpos, i - @rpos) }
+        @rpos = i + 2
+        return line
+      end
+      i += 1
+    end
+    # the line runs past the buffer: collect it a byte at a time
+    size = 0
+    while true
+      byte = read_byte!
+      if byte == 10_u8 && size > 0 && @line[size - 1] == 13_u8
+        size -= 1
+        return String.new(size) { |target| target.copy_from(@line.to_unsafe, size) }
+      end
+      if size == @line.size
+        bigger = Bytes.new(@line.size * 2)
+        bigger.to_unsafe.copy_from(@line.to_unsafe, size)
+        @line = bigger
+      end
+      @line[size] = byte
+      size += 1
+    end
+    ""
+  end
+
+  private def read_fully(target : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+    done = 0
+    while done < count
+      if @rpos == @rlen && count - done >= @rbuf.size
+        # a big read goes straight to its target
+        n = @transport.read(target + done, count - done)!
+        return ConnectionError.new("the server closed the connection") if n == 0
+        done += n
+        next
+      end
+      fill!
+      take = @rlen - @rpos
+      take = count - done if take > count - done
+      (target + done).copy_from(@rbuf.to_unsafe + @rpos, take)
+      @rpos += take
+      done += take
+    end
+    nil
+  end
+
+  # At least one byte in the buffer; nothing when it holds some.
+  private def fill : Nil | ConnectionError
+    return nil if @rpos < @rlen
+    n = @transport.read(@rbuf.to_unsafe, @rbuf.size)!
+    return ConnectionError.new("the server closed the connection") if n == 0
+    @rpos = 0
+    @rlen = n
+    nil
+  end
+end
