@@ -1,0 +1,114 @@
+# Pub/Sub: a connection that subscribes to channels and patterns reads
+# the messages published to them, and nothing else, until it unsubscribes
+# from every one. https://redis.io/docs/latest/develop/pubsub/
+module redis/subscription
+
+import std/tuple
+import redis/errors::{CommandError, ConnectionError, Failure}
+import redis/stream::{Stream}
+import redis/value::{Value}
+
+# A message published to a channel this connection subscribed to, or to
+# one matching a pattern it subscribed to: then *pattern* is that pattern.
+pub struct Message
+  getter channel : String
+  getter payload : String
+  getter pattern : String?
+
+  def initialize(@channel : String, @payload : String, @pattern : String? = nil)
+  end
+end
+
+# A connection's subscriptions. The commands write and do not wait: the
+# server's confirmations arrive among the messages, and `each` reads them
+# there. Another task may subscribe and unsubscribe while `each` reads.
+pub class Subscription
+  @stream : Stream
+  @read_timeout_ms : Int32?
+  @write_timeout_ms : Int32?
+  # Channels and patterns subscribed, as the server last counted them.
+  @count = 0_i64
+
+  def initialize(@stream : Stream, @read_timeout_ms : Int32? = nil, @write_timeout_ms : Int32? = nil)
+  end
+
+  # https://redis.io/docs/latest/commands/subscribe/
+  def subscribe(channels : Array(String)) : Nil | ConnectionError
+    send(["SUBSCRIBE"] + channels)
+  end
+
+  def subscribe(*channels : String) : Nil | ConnectionError
+    subscribe(channels.to_a)
+  end
+
+  # Subscribes to the channels matching each glob of *patterns*.
+  # https://redis.io/docs/latest/commands/psubscribe/
+  def psubscribe(patterns : Array(String)) : Nil | ConnectionError
+    send(["PSUBSCRIBE"] + patterns)
+  end
+
+  def psubscribe(*patterns : String) : Nil | ConnectionError
+    psubscribe(patterns.to_a)
+  end
+
+  # Unsubscribes from *channels*, from every channel when none are named.
+  # https://redis.io/docs/latest/commands/unsubscribe/
+  def unsubscribe(channels : Array(String) = [] of String) : Nil | ConnectionError
+    send(["UNSUBSCRIBE"] + channels)
+  end
+
+  def unsubscribe(*channels : String) : Nil | ConnectionError
+    unsubscribe(channels.to_a)
+  end
+
+  # https://redis.io/docs/latest/commands/punsubscribe/
+  def punsubscribe(patterns : Array(String) = [] of String) : Nil | ConnectionError
+    send(["PUNSUBSCRIBE"] + patterns)
+  end
+
+  def punsubscribe(*patterns : String) : Nil | ConnectionError
+    punsubscribe(patterns.to_a)
+  end
+
+  # How many channels and patterns are subscribed, as the server last
+  # confirmed.
+  def count : Int64
+    @count
+  end
+
+  # Reads, yielding each message, until an unsubscribe leaves no channel
+  # and no pattern subscribed; the connection then runs commands again.
+  # No read timeout applies while it waits.
+  def each(& : Message -> Nil) : Nil | Failure
+    @stream.timeouts(nil, @write_timeout_ms)
+    defer @stream.timeouts(@read_timeout_ms, @write_timeout_ms)
+    while true
+      reply = @stream.read_value!
+      unless reply.is_a?(Array(Value)) && reply.size >= 2
+        @stream.close
+        return ConnectionError.new("unexpected reply in a subscription: #{reply.inspect}")
+      end
+      kind = reply[0]
+      case kind
+      when "message"
+        yield Message.new(text(reply[1]), text(reply[2]?))
+      when "pmessage"
+        yield Message.new(text(reply[2]?), text(reply[3]?), text(reply[1]))
+      when "subscribe", "psubscribe", "unsubscribe", "punsubscribe"
+        count = reply[2]?
+        @count = count if count.is_a?(Int64)
+        return nil if @count == 0 && (kind == "unsubscribe" || kind == "punsubscribe")
+      end
+    end
+    nil
+  end
+
+  private def send(command : Array(String)) : Nil | ConnectionError
+    @stream.write_command(command)
+    @stream.flush
+  end
+
+  private def text(value : Value?) : String
+    value.is_a?(String) ? value : ""
+  end
+end
