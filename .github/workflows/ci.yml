@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The oldest iyi this release supports (README, Requirements).
+      IYI_VERSION: 0.18.0
+      REDIS_TEST_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install iyi
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+
+      - run: iyi version
+
+      # Over plain TCP: `iyi test` runs each case as a task, where a debug
+      # build's TLS handshake overruns the stack (iyilang/iyi#130).
+      - name: Test
+        run: iyi test redis
+
+      - name: Build the examples
+        run: |
+          for program in examples/*.iyi; do
+            echo "building $program"
+            iyi build "$program" -o "$RUNNER_TEMP/example"
+          done
+
+      - name: Check formatting
+        run: iyi fmt --check redis.iyi redis tools examples
