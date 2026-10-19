@@ -1,0 +1,35 @@
+# A Redis client for iyi, after jgaskins/redis
+# (https://github.com/jgaskins/redis): RESP over TCP, TLS or a Unix socket,
+# a connection pool, typed commands, pipelines, transactions and Pub/Sub.
+#
+# ```
+# import redis
+#
+# redis = Redis.connect("redis://localhost:6379/0")!
+# redis.set("greeting", "hello")!
+# redis.get("greeting")! # => "hello"
+# ```
+module redis
+
+pub import redis/client
+pub import redis/connection
+pub import redis/errors
+pub import redis/options
+pub import redis/subscription
+pub import redis/value
+
+import redis/errors::{Failure}
+
+pub VERSION = "0.1.0"
+
+# A pooled client of the server *url* names; see `Redis::Options::Options`
+# for what a URL may say.
+pub def connect(url : String = "redis://localhost:6379") : Redis::Client::Client | Failure
+  Redis::Client::Client.connect(url)
+end
+
+# A pooled client of the server the environment variable *name* names,
+# `redis://localhost:6379` when it is not set.
+pub def from_env(name : String = "REDIS_URL") : Redis::Client::Client | Failure
+  Redis::Client::Client.from_env(name)
+end
