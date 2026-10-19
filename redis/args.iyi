@@ -1,0 +1,120 @@
+# What a command's arguments are written as.
+module redis/args
+
+import std/float
+
+# An end of a list, for `LMOVE` and `BLMOVE`.
+pub enum Side
+  Left
+  Right
+end
+
+# *side* as a command spells it.
+pub def side(side : Side) : String
+  side.left? ? "LEFT" : "RIGHT"
+end
+
+# *value* as a command reads a float: `inf` and `-inf` for the infinities,
+# which Redis accepts as scores and `to_s` writes as `Infinity`.
+pub def float(value : Float64) : String
+  return "inf" if value == Float64::INFINITY
+  return "-inf" if value == -Float64::INFINITY
+  value.to_s
+end
+
+# ------------------------------------------------------------- commands
+#
+# The arguments of the commands with options, shared by `Commands` and
+# `DeferredCommands`.
+
+pub def scan_command(command : Array(String), match : String?, count : Int64?, type : String?) : Array(String)
+  if match
+    command << "MATCH" << match
+  end
+  if count
+    command << "COUNT" << count.to_s
+  end
+  if type
+    command << "TYPE" << type
+  end
+  command
+end
+
+pub def set_command(key : String, value : String, ex : Int64?, px : Int64?, nx : Bool, xx : Bool, keepttl : Bool) : Array(String)
+  command = ["SET", key, value]
+  if ex
+    command << "EX" << ex.to_s
+  end
+  if px
+    command << "PX" << px.to_s
+  end
+  command << "NX" if nx
+  command << "XX" if xx
+  command << "KEEPTTL" if keepttl
+  command
+end
+
+pub def getex_command(key : String, ex : Int64?, px : Int64?, persist : Bool) : Array(String)
+  command = ["GETEX", key]
+  if ex
+    command << "EX" << ex.to_s
+  end
+  if px
+    command << "PX" << px.to_s
+  end
+  command << "PERSIST" if persist
+  command
+end
+
+pub def pairs_command(command : Array(String), values : Hash(String, String)) : Array(String)
+  values.each do |key, value|
+    command << key << value
+  end
+  command
+end
+
+pub def limit_command(command : Array(String), offset : Int64?, count : Int64?) : Array(String)
+  if offset || count
+    command << "LIMIT" << (offset || 0_i64).to_s << (count || -1_i64).to_s
+  end
+  command
+end
+
+pub def zadd_command(key : String, members : Hash(String, Float64), nx : Bool, xx : Bool, gt : Bool, lt : Bool, ch : Bool) : Array(String)
+  command = ["ZADD", key]
+  command << "NX" if nx
+  command << "XX" if xx
+  command << "GT" if gt
+  command << "LT" if lt
+  command << "CH" if ch
+  members.each do |member, score|
+    command << float(score) << member
+  end
+  command
+end
+
+pub def xadd_command(key : String, fields : Hash(String, String), id : String, maxlen : Int64?, approximate : Bool, nomkstream : Bool) : Array(String)
+  command = ["XADD", key]
+  command << "NOMKSTREAM" if nomkstream
+  if maxlen
+    command << "MAXLEN"
+    command << "~" if approximate
+    command << maxlen.to_s
+  end
+  command << id
+  pairs_command(command, fields)
+end
+
+pub def xread_command(command : Array(String), streams : Hash(String, String), count : Int64?, block_ms : Int64?, noack : Bool) : Array(String)
+  if count
+    command << "COUNT" << count.to_s
+  end
+  if block_ms
+    command << "BLOCK" << block_ms.to_s
+  end
+  command << "NOACK" if noack
+  command << "STREAMS"
+  streams.each_key { |key| command << key }
+  streams.each_value { |id| command << id }
+  command
+end

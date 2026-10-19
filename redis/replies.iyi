@@ -1,0 +1,249 @@
+# A reply as the type its command answers. Each takes what `run` answers
+# and hands on its error; a reply of another shape than the command's is a
+# `ConnectionError`, since it means the two sides disagree about the
+# protocol.
+module redis/replies
+
+import std/text
+import redis/errors::{CommandError, ConnectionError, Failure}
+import redis/value::{Value, StreamEntry}
+
+alias Reply = Value | ConnectionError
+
+pub def unexpected(value : Value) : ConnectionError
+  ConnectionError.new("unexpected reply: #{value.inspect}")
+end
+
+pub def as_integer(reply : Reply) : Int64 | Failure
+  value = reply!
+  value.is_a?(Int64) ? value : unexpected(value)
+end
+
+pub def as_integer?(reply : Reply) : Int64? | Failure
+  value = reply!
+  case value
+  when Int64, Nil then value
+  else                 unexpected(value)
+  end
+end
+
+# An integer reply that is a yes or a no: `EXPIRE`, `SISMEMBER`, ...
+pub def as_bool(reply : Reply) : Bool | Failure
+  value = reply!
+  value.is_a?(Int64) ? value == 1 : unexpected(value)
+end
+
+# A status reply, `OK` mostly, whose text says nothing more.
+pub def as_ok(reply : Reply) : Nil | Failure
+  value = reply!
+  value.is_a?(String) ? nil : unexpected(value)
+end
+
+# `SET`'s reply: `OK` when it set the key, nil when `NX` or `XX` kept it
+# from doing so.
+pub def as_stored(reply : Reply) : Bool | Failure
+  value = reply!
+  case value
+  when String then true
+  when Nil    then false
+  else             unexpected(value)
+  end
+end
+
+pub def as_string(reply : Reply) : String | Failure
+  value = reply!
+  value.is_a?(String) ? value : unexpected(value)
+end
+
+pub def as_string?(reply : Reply) : String? | Failure
+  value = reply!
+  case value
+  when String, Nil then value
+  else                  unexpected(value)
+  end
+end
+
+pub def as_float(reply : Reply) : Float64 | Failure
+  value = reply!
+  to_float(value) || unexpected(value)
+end
+
+pub def as_float?(reply : Reply) : Float64? | Failure
+  value = reply!
+  return nil if value.nil?
+  to_float(value) || unexpected(value)
+end
+
+pub def as_array(reply : Reply) : Array(Value) | Failure
+  value = reply!
+  value.is_a?(Array(Value)) ? value : unexpected(value)
+end
+
+# An array of strings: keys, members, fields.
+pub def as_strings(reply : Reply) : Array(String) | Failure
+  to_strings(reply!)
+end
+
+# An array of strings, or nil: `LPOP key count` of a key that is not there.
+pub def as_strings?(reply : Reply) : Array(String)? | Failure
+  value = reply!
+  return nil if value.nil?
+  to_strings(value)
+end
+
+# An array of strings and nils: `MGET`, `HMGET`.
+pub def as_optional_strings(reply : Reply) : Array(String?) | Failure
+  value = reply!
+  return unexpected(value) unless value.is_a?(Array(Value))
+  result = Array(String?).new(value.size)
+  value.each do |item|
+    case item
+    when String, Nil then result << item
+    else                  return unexpected(value)
+    end
+  end
+  result
+end
+
+pub def as_bools(reply : Reply) : Array(Bool) | Failure
+  value = reply!
+  return unexpected(value) unless value.is_a?(Array(Value))
+  result = Array(Bool).new(value.size)
+  value.each do |item|
+    return unexpected(value) unless item.is_a?(Int64)
+    result << (item == 1)
+  end
+  result
+end
+
+# Fields and values, alternating: `HGETALL`, `CONFIG GET`.
+pub def as_hash(reply : Reply) : Hash(String, String) | Failure
+  to_hash(reply!)
+end
+
+# A key and an element: `BLPOP`, nil when it timed out.
+pub def as_pair?(reply : Reply) : Tuple(String, String)? | Failure
+  value = reply!
+  return nil if value.nil?
+  items = to_strings(value)!
+  return unexpected(value) unless items.size == 2
+  {items[0], items[1]}
+end
+
+# Members and their scores, alternating: `ZRANGE ... WITHSCORES`,
+# `ZPOPMIN key count`.
+pub def as_scored(reply : Reply) : Array(Tuple(String, Float64)) | Failure
+  value = reply!
+  items = to_strings(value)!
+  return unexpected(value) unless items.size.even?
+  result = Array(Tuple(String, Float64)).new(items.size // 2)
+  i = 0
+  while i < items.size
+    score = parse_float(items[i + 1]) || return unexpected(value)
+    result << {items[i], score}
+    i += 2
+  end
+  result
+end
+
+# One member and its score, nil when there was none: `ZPOPMIN key`.
+pub def as_scored?(reply : Reply) : Tuple(String, Float64)? | Failure
+  members = as_scored(reply)!
+  members.first?
+end
+
+# A `SCAN` page: the next cursor, "0" after the last page, and the items.
+pub def as_scan_page(reply : Reply) : Tuple(String, Array(String)) | Failure
+  value = reply!
+  return unexpected(value) unless value.is_a?(Array(Value)) && value.size == 2
+  cursor = value[0]
+  return unexpected(value) unless cursor.is_a?(String)
+  {cursor, to_strings(value[1])!}
+end
+
+# Stream entries: `XRANGE`, `XREVRANGE`.
+pub def as_entries(reply : Reply) : Array(StreamEntry) | Failure
+  to_entries(reply!)
+end
+
+# Each stream's new entries, by key: `XREAD`, `XREADGROUP`. Empty when the
+# wait ran out with nothing new.
+pub def as_streams(reply : Reply) : Hash(String, Array(StreamEntry)) | Failure
+  value = reply!
+  result = {} of String => Array(StreamEntry)
+  return result if value.nil?
+  return unexpected(value) unless value.is_a?(Array(Value))
+  value.each do |stream|
+    return unexpected(value) unless stream.is_a?(Array(Value)) && stream.size == 2
+    key = stream[0]
+    return unexpected(value) unless key.is_a?(String)
+    result[key] = to_entries(stream[1])!
+  end
+  result
+end
+
+# `XAUTOCLAIM`'s cursor for the next call ("0-0" after the last) and the
+# entries it claimed. Entries deleted since they were read are left out.
+pub def as_autoclaim(reply : Reply) : Tuple(String, Array(StreamEntry)) | Failure
+  value = reply!
+  return unexpected(value) unless value.is_a?(Array(Value)) && value.size >= 2
+  cursor = value[0]
+  return unexpected(value) unless cursor.is_a?(String)
+  {cursor, to_entries(value[1])!}
+end
+
+# A float as Redis writes one, `inf` and `-inf` included.
+pub def parse_float(text : String) : Float64?
+  case text
+  when "inf", "+inf" then Float64::INFINITY
+  when "-inf"        then -Float64::INFINITY
+  else                    text.to_f?
+  end
+end
+
+# ------------------------------------------------------------- shapes
+
+def to_float(value : Value) : Float64?
+  case value
+  when String then parse_float(value)
+  when Int64  then value.to_f
+  else             nil
+  end
+end
+
+def to_strings(value : Value) : Array(String) | ConnectionError
+  return unexpected(value) unless value.is_a?(Array(Value))
+  result = Array(String).new(value.size)
+  value.each do |item|
+    return unexpected(value) unless item.is_a?(String)
+    result << item
+  end
+  result
+end
+
+def to_hash(value : Value) : Hash(String, String) | ConnectionError
+  items = to_strings(value)!
+  return unexpected(value) unless items.size.even?
+  result = {} of String => String
+  i = 0
+  while i < items.size
+    result[items[i]] = items[i + 1]
+    i += 2
+  end
+  result
+end
+
+# Entries whose fields are nil - deleted, in `XAUTOCLAIM`'s and
+# `XCLAIM`'s replies - are left out.
+def to_entries(value : Value) : Array(StreamEntry) | ConnectionError
+  return unexpected(value) unless value.is_a?(Array(Value))
+  result = Array(StreamEntry).new(value.size)
+  value.each do |entry|
+    return unexpected(value) unless entry.is_a?(Array(Value)) && entry.size == 2
+    id = entry[0]
+    return unexpected(value) unless id.is_a?(String)
+    next if entry[1].nil?
+    result << StreamEntry.new(id, to_hash(entry[1])!)
+  end
+  result
+end
