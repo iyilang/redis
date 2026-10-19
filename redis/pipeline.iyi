@@ -1,0 +1,139 @@
+# Commands sent together: a pipeline, and a transaction, which is a
+# pipeline the server runs as one between `MULTI` and `EXEC`.
+module redis/pipeline
+
+import redis/deferred::{DeferredCommands}
+import redis/errors::{CommandError, ConnectionError, Failure}
+import redis/stream::{Stream}
+import redis/value::{Value}
+
+# Queues commands in memory; `Connection#pipeline` sends them in one write
+# when its block ends, and reads every reply.
+pub class Pipeline < DeferredCommands
+  @stream : Stream
+  @mark : Int32
+  @count = 0
+  @sent = false
+
+  def initialize(@stream : Stream)
+    @mark = @stream.mark
+  end
+
+  def run(command : Array(String)) : Nil
+    @stream.write_command(command)
+    @count += 1
+    nil
+  end
+
+  # How many commands are queued.
+  def size : Int32
+    @count
+  end
+
+  # Sends the queue and reads a reply for each command, in order; a
+  # command's error reply is a `CommandError` in its place.
+  def commit : Array(Value) | ConnectionError
+    @sent = true
+    @stream.flush!
+    replies = Array(Value).new(@count)
+    @count.times do
+      reply = @stream.read_value
+      return reply if reply.is_a?(ConnectionError)
+      replies << reply
+    end
+    replies
+  end
+
+  # Forgets what was queued, unless it was sent: what a block left early
+  # leaves behind.
+  def abandon : Nil
+    @stream.rewind_to(@mark) unless @sent
+  end
+end
+
+# Queues commands between `MULTI` and `EXEC`; `Connection#multi` sends them
+# in one write when its block ends. The server runs them one after the
+# other with no other client's command between, or, after a `WATCH`ed key
+# changed, none of them.
+pub class Transaction < DeferredCommands
+  @stream : Stream
+  @mark : Int32
+  @count = 0
+  @sent = false
+  @discarded = false
+
+  def initialize(@stream : Stream)
+    @mark = @stream.mark
+    @stream.write_command(["MULTI"])
+  end
+
+  def run(command : Array(String)) : Nil
+    return nil if @discarded
+    @stream.write_command(command)
+    @count += 1
+    nil
+  end
+
+  # Forgets every command queued, and ignores those queued after: nothing
+  # is sent, and `multi` answers nil. A `return` from the block does the
+  # same.
+  def discard : Nil
+    @stream.rewind_to(@mark)
+    @discarded = true
+    nil
+  end
+
+  def discarded? : Bool
+    @discarded
+  end
+
+  # Whether `exec` sent it.
+  def sent? : Bool
+    @sent
+  end
+
+  # How many commands are queued.
+  def size : Int32
+    @count
+  end
+
+  # Sends the transaction and answers `EXEC`'s replies, one per command; nil
+  # when it was discarded, or when a `WATCH`ed key changed and the server
+  # ran nothing. A command the server refused to queue - unknown, or with
+  # the wrong number of arguments - fails the whole transaction with its
+  # error.
+  def exec : Array(Value)? | Failure
+    return nil if @discarded
+    @stream.write_command(["EXEC"])
+    @sent = true
+    @stream.flush!
+    # every reply is read, whatever came first, so the connection stays in
+    # step with the server
+    refused = nil.as(CommandError?)
+    started = @stream.read_value
+    return started if started.is_a?(ConnectionError)
+    refused = started if started.is_a?(CommandError)
+    @count.times do
+      queued = @stream.read_value
+      return queued if queued.is_a?(ConnectionError)
+      refused ||= queued if queued.is_a?(CommandError)
+    end
+    result = @stream.read_value
+    return result if result.is_a?(ConnectionError)
+    if failure = refused
+      return failure
+    end
+    case result
+    when Array(Value) then result
+    when Nil          then nil
+    when CommandError then result
+    else                   ConnectionError.new("unexpected reply to EXEC: #{result.inspect}")
+    end
+  end
+
+  # Forgets what was queued, unless it was sent: what a block left early
+  # leaves behind.
+  def abandon : Nil
+    @stream.rewind_to(@mark) unless @sent
+  end
+end
