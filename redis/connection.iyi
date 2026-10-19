@@ -1,0 +1,245 @@
+# One connection to a Redis server.
+module redis/connection
+
+import std/tuple
+import std/socket::{IyiSocket, SocketError}
+import std/tls::{TlsClient, TlsConfig, TlsError}
+import std/x509::{Certificate, X509Error}
+import redis/commands::{Commands}
+import redis/errors::{CommandError, ConnectionError, Failure}
+import redis/options::{Options}
+import redis/pipeline::{Pipeline, Transaction}
+import redis/stream::{Stream, SocketTransport, TlsTransport, Transport}
+import redis/subscription::{Subscription, Message}
+import redis/value::{Value}
+
+# A connection: every command of `Commands`, run one at a time, plus what
+# needs the same connection from one command to the next - pipelines,
+# transactions, `WATCH`, `SELECT` and subscriptions.
+#
+# A connection serves one task at a time; `Client` keeps a pool of them for
+# many. After a `ConnectionError` it is closed, and every command answers
+# one.
+#
+# ```
+# conn = Redis::Connection::Connection.connect("redis://localhost:6379/0")!
+# conn.set("greeting", "hello")!
+# conn.get("greeting")! # => "hello"
+# conn.close
+# ```
+pub class Connection < Commands
+  # The options it was opened with, shared with the `Client` that opened
+  # it: not to be changed through here.
+  getter options : Options
+  # The database selected, `options.db` until `select_db`.
+  getter db : Int32
+  @stream : Stream
+
+  def initialize(@stream : Stream, @options : Options)
+    @db = @options.db
+    @watching = false
+  end
+
+  # Connects to the server *url* names (see `Options`).
+  def self.connect(url : String) : Connection | Failure
+    connect(Options.parse(url)!)
+  end
+
+  # Connects to the server *options* name, over TLS for `rediss`, then
+  # authenticates, selects the database and names the client as they say.
+  def self.connect(options : Options) : Connection | Failure
+    transport = open(options)!
+    stream = Stream.new(transport)
+    stream.timeouts(options.read_timeout_ms, options.write_timeout_ms)
+    connection = Connection.new(stream, options)
+    ready = connection.handshake
+    if ready.is_a?(CommandError | ConnectionError)
+      connection.close
+      return ready
+    end
+    connection
+  end
+
+  private def self.open(options : Options) : Transport | ConnectionError
+    timeout = options.connect_timeout_ms || -1
+    socket = if path = options.unix_path
+               IyiSocket.connect_unix(path)
+             else
+               IyiSocket.connect(options.host, options.port, timeout)
+             end
+    case socket
+    in SocketError then return ConnectionError.new("cannot connect to Redis at #{options.address}: #{socket.message}")
+    in Cancelled   then return ConnectionError.new("the connection to Redis at #{options.address} was cancelled")
+    in IyiSocket
+    end
+    return SocketTransport.new(socket) unless options.tls
+    config = TlsConfig.new
+    if path = options.ca_file
+      unless File.exists?(path)
+        socket.close
+        return ConnectionError.new("ca_file #{path.inspect} does not exist")
+      end
+      roots = Certificate.from_pem(File.read(path))
+      if roots.is_a?(X509Error)
+        socket.close
+        return ConnectionError.new("cannot read ca_file #{path.inspect}: #{roots.message}")
+      end
+      config.roots = roots
+    end
+    tls = TlsClient.over(socket, options.host, config, timeout)
+    if tls.is_a?(TlsError)
+      socket.close
+      return ConnectionError.new("TLS with Redis at #{options.address} failed: #{tls.to_s}")
+    end
+    TlsTransport.new(tls)
+  end
+
+  # `AUTH`, `SELECT` and `CLIENT SETNAME`, as the options ask, in one
+  # round trip.
+  protected def handshake : Nil | Failure
+    result = pipeline do |pipe|
+      if password = @options.password
+        if username = @options.username
+          pipe.run(["AUTH", username, password])
+        else
+          pipe.run(["AUTH", password])
+        end
+      end
+      pipe.run(["SELECT", @options.db.to_s]) unless @options.db == 0
+      if name = @options.client_name
+        pipe.run(["CLIENT", "SETNAME", name])
+      end
+    end!
+    result.each do |reply|
+      return reply if reply.is_a?(CommandError)
+    end
+    nil
+  end
+
+  def run(command : Array(String)) : Value | ConnectionError
+    return ConnectionError.new("the connection is closed") if closed?
+    @stream.write_command(command)
+    @stream.flush!
+    @stream.read_value
+  end
+
+  # Queues the commands the block gives the pipeline, sends them in one
+  # write when it ends, and answers their replies in order: one round trip
+  # for all of them. A command's error reply is a `CommandError` in its
+  # place. Left early - a `return`, a `!` - the block sends nothing.
+  #
+  # ```
+  # replies = conn.pipeline do |pipe|
+  #   pipe.incr("visits")
+  #   pipe.set("last", "now")
+  # end! # => [1, "OK"]
+  # ```
+  def pipeline(& : Pipeline -> Nil) : Array(Value) | ConnectionError
+    return ConnectionError.new("the connection is closed") if closed?
+    pipe = Pipeline.new(@stream)
+    defer pipe.abandon
+    yield pipe
+    pipe.commit
+  end
+
+  # Runs the commands the block gives the transaction between `MULTI` and
+  # `EXEC`, sent in one write when it ends, and answers their replies; nil
+  # when the block discarded it (`Transaction#discard`, or a `return` or a
+  # `!` out of the block, which send nothing), or when a key this
+  # connection `watch`ed changed first and the server ran none of them.
+  #
+  # ```
+  # conn.watch("balance")!
+  # balance = (conn.get("balance")! || "0").to_i
+  # replies = conn.multi do |txn|
+  #   txn.set("balance", (balance - 10).to_s)
+  # end!
+  # # replies is nil: "balance" changed meanwhile, and nothing was set
+  # ```
+  def multi(& : Transaction -> Nil) : Array(Value)? | Failure
+    return ConnectionError.new("the connection is closed") if closed?
+    txn = Transaction.new(@stream)
+    defer txn.abandon
+    yield txn
+    result = txn.exec
+    # EXEC ends every WATCH, whatever it answers
+    @watching = false if txn.sent?
+    result
+  end
+
+  # Makes this connection's next `multi` run nothing if any of *keys*
+  # changes first. https://redis.io/docs/latest/commands/watch/
+  def watch(keys : Array(String)) : Nil | Failure
+    run(["WATCH"] + keys)!
+    @watching = true
+    nil
+  end
+
+  def watch(*keys : String) : Nil | Failure
+    watch(keys.to_a)
+  end
+
+  # https://redis.io/docs/latest/commands/unwatch/
+  def unwatch : Nil | Failure
+    run(["UNWATCH"])!
+    @watching = false
+    nil
+  end
+
+  # Switches this connection to database *db*. A `Client` closes a
+  # connection given back on another database than its URL's, rather than
+  # hand it to the next task. https://redis.io/docs/latest/commands/select/
+  def select_db(db : Int32) : Nil | Failure
+    run(["SELECT", db.to_s])!
+    @db = db
+    nil
+  end
+
+  # This connection's subscriptions: subscribe, then read with `each`.
+  # Until every channel and pattern is unsubscribed the connection runs no
+  # other command.
+  #
+  # ```
+  # sub = conn.subscription
+  # sub.subscribe("news")!
+  # sub.each do |message|
+  #   puts message.payload
+  #   sub.unsubscribe if message.payload == "bye"
+  # end!
+  # ```
+  def subscription : Subscription
+    Subscription.new(@stream, @options.read_timeout_ms, @options.write_timeout_ms)
+  end
+
+  # Subscribes to *channels* and yields each message and the subscription,
+  # until every channel and pattern is unsubscribed.
+  # https://redis.io/docs/latest/commands/subscribe/
+  def subscribe(channels : Array(String), & : Message, Subscription -> Nil) : Nil | Failure
+    sub = subscription
+    sub.subscribe(channels)!
+    sub.each { |message| yield message, sub }
+  end
+
+  # Subscribes to the channels matching *patterns*, as `subscribe` does.
+  # https://redis.io/docs/latest/commands/psubscribe/
+  def psubscribe(patterns : Array(String), & : Message, Subscription -> Nil) : Nil | Failure
+    sub = subscription
+    sub.psubscribe(patterns)!
+    sub.each { |message| yield message, sub }
+  end
+
+  # Whether a `watch` is in force: no `unwatch` or sent `multi` since. A
+  # `Client` sends `UNWATCH` for a connection given back so, which would
+  # otherwise make the next task's `multi` run nothing.
+  def watching? : Bool
+    @watching
+  end
+
+  def closed? : Bool
+    @stream.closed?
+  end
+
+  def close : Nil
+    @stream.close
+  end
+end

@@ -1,0 +1,254 @@
+# A connection against a server: `REDIS_TEST_URL`, or database 15 on
+# localhost. The database is emptied first.
+module redis/connection_test
+
+import redis/connection::{Connection}
+import redis/errors::{CommandError, ConnectionError, Failure}
+import redis/options::{Options}
+import redis/subscription::{Message, Subscription}
+import redis/value::{Value}
+
+URL = Program.env("REDIS_TEST_URL") || "redis://localhost:6379/15"
+
+def connect : Connection
+  conn = Connection.connect(URL).or_panic
+  conn.flushdb.or_panic
+  conn
+end
+
+test "a pipeline answers every reply in order, an error reply in its place" do
+  conn = connect
+  replies = conn.pipeline do |pipe|
+    pipe.incr("p")
+    pipe.set("s", "v")
+    pipe.run(["NO_SUCH_COMMAND"])
+    pipe.get("s")
+    pipe.lrange("p", 0, -1)
+  end.or_panic
+  assert_eq 5, replies.size
+  assert_eq 1_i64, replies[0]
+  assert_eq "OK", replies[1]
+  assert replies[2].is_a?(CommandError), replies[2].inspect
+  assert_eq "v", replies[3]
+  assert_eq "WRONGTYPE", replies[4].as(CommandError).kind
+  assert_eq [] of Value, conn.pipeline { |pipe| }.or_panic
+  assert_eq "v", conn.get("s").or_panic
+end
+
+test "a pipeline of many commands" do
+  conn = connect
+  replies = conn.pipeline do |pipe|
+    10000.times { |i| pipe.rpush("big", "item #{i}") }
+  end.or_panic
+  assert_eq 10000, replies.size
+  assert_eq 10000_i64, replies.last
+  assert_eq 10000, conn.lrange("big", 0, -1).or_panic.size
+end
+
+# Leaves the pipeline's block with `!` after queuing a command.
+def pipeline_left_early(conn : Connection) : Nil | Failure
+  conn.pipeline do |pipe|
+    pipe.set("early", "sent")
+    ConnectionError.new("left").as(Nil | ConnectionError)!
+    pipe.set("late", "sent")
+  end!
+  nil
+end
+
+test "a pipeline's block left early sends nothing" do
+  conn = connect
+  left = pipeline_left_early(conn)
+  assert_eq "left", left.as(ConnectionError).message
+  assert_nil conn.get("early").or_panic
+  assert_eq "PONG", conn.ping.or_panic
+end
+
+test "a transaction runs its commands and answers their replies" do
+  conn = connect
+  replies = conn.multi do |txn|
+    txn.set("t", "1")
+    txn.incr("t")
+    txn.get("t")
+  end.or_panic
+  assert_eq ["OK", 2_i64, "2"] of Value, replies
+end
+
+test "a transaction discarded runs nothing" do
+  conn = connect
+  replies = conn.multi do |txn|
+    txn.set("t", "1")
+    txn.discard
+    txn.set("u", "1")
+  end.or_panic
+  assert_nil replies
+  assert_eq 0_i64, conn.exists("t", "u").or_panic
+  assert_eq "PONG", conn.ping.or_panic
+end
+
+def multi_left_early(conn : Connection) : Nil | Failure
+  conn.multi do |txn|
+    txn.set("t", "1")
+    ConnectionError.new("left").as(Nil | ConnectionError)!
+  end!
+  nil
+end
+
+test "a transaction's block left early runs nothing" do
+  conn = connect
+  assert multi_left_early(conn).is_a?(ConnectionError)
+  assert_nil conn.get("t").or_panic
+  assert_eq "PONG", conn.ping.or_panic
+end
+
+test "a command the server will not queue fails the transaction" do
+  conn = connect
+  failed = conn.multi do |txn|
+    txn.set("t", "1")
+    txn.run(["NO_SUCH_COMMAND"])
+  end
+  assert failed.is_a?(CommandError), failed.inspect
+  assert_eq "ERR", failed.as(CommandError).kind
+  assert_nil conn.get("t").or_panic
+end
+
+test "a command that fails as it runs fails alone" do
+  conn = connect
+  conn.set("s", "v").or_panic
+  replies = conn.multi do |txn|
+    txn.lpush("s", "x")
+    txn.set("t", "1")
+  end.or_panic.as(Array(Value))
+  assert_eq "WRONGTYPE", replies[0].as(CommandError).kind
+  assert_eq "OK", replies[1]
+end
+
+test "a watched key changed by another client aborts the transaction" do
+  conn = connect
+  other = Connection.connect(URL).or_panic
+  conn.set("balance", "100").or_panic
+  conn.watch("balance").or_panic
+  other.set("balance", "50").or_panic
+  aborted = conn.multi { |txn| txn.set("balance", "90") }.or_panic
+  assert_nil aborted
+  assert_eq "50", conn.get("balance").or_panic
+  conn.watch(["balance"]).or_panic
+  conn.unwatch.or_panic
+  other.set("balance", "40").or_panic
+  ran = conn.multi { |txn| txn.set("balance", "30") }.or_panic
+  assert_eq ["OK"] of Value, ran
+  other.close
+end
+
+test "select_db, and a URL's database and client name" do
+  conn = Connection.connect(URL).or_panic
+  conn.select_db(14).or_panic
+  conn.set("in14", "x").or_panic
+  named = Connection.connect(Options.parse("redis://localhost:6379/14?client_name=iyi-redis-test").or_panic).or_panic
+  assert_eq "x", named.get("in14").or_panic
+  assert_eq "iyi-redis-test", named.run(["CLIENT", "GETNAME"]).or_panic
+  named.del("in14").or_panic
+  named.close
+  conn.close
+end
+
+test "a password the server refuses fails the connect" do
+  refused = Connection.connect("redis://:wrong@localhost:6379/15")
+  assert refused.is_a?(CommandError), refused.inspect
+end
+
+test "a server that is not there fails the connect" do
+  refused = Connection.connect("redis://127.0.0.1:1/0?connect_timeout=1")
+  assert refused.is_a?(ConnectionError), refused.inspect
+  assert_includes refused.as(ConnectionError).message, "cannot connect to Redis at 127.0.0.1:1"
+end
+
+test "a connection the server closed fails, and stays closed" do
+  conn = connect
+  killer = Connection.connect(URL).or_panic
+  id = conn.run(["CLIENT", "ID"]).or_panic.as(Int64)
+  killer.run(["CLIENT", "KILL", "ID", id.to_s]).or_panic
+  failed = conn.get("x")
+  assert failed.is_a?(ConnectionError), failed.inspect
+  assert conn.closed?
+  again = conn.ping
+  assert_eq "the connection is closed", again.as(ConnectionError).message
+  killer.close
+end
+
+test "a read timeout fails the command and the connection" do
+  conn = Connection.connect("#{URL}?read_timeout=0.05").or_panic
+  slow = conn.blpop(["nothing"], 1.0)
+  assert slow.is_a?(ConnectionError), slow.inspect
+  assert conn.closed?
+end
+
+test "subscribe yields messages until every channel is unsubscribed" do
+  conn = connect
+  publisher = Connection.connect(URL).or_panic
+  got = [] of String
+  group do |g|
+    g.spawn do
+      # wait until the subscription is there before publishing
+      while publisher.run(["PUBSUB", "NUMSUB", "news"]).or_panic.as(Array(Value))[1] == 0_i64
+        sleep(5)
+      end
+      publisher.publish("news", "one").or_panic
+      publisher.publish("news", "two").or_panic
+      publisher.publish("news", "bye").or_panic
+      0
+    end
+    conn.subscribe(["news"]) do |message, sub|
+      got << "#{message.channel}:#{message.payload}"
+      sub.unsubscribe if message.payload == "bye"
+    end.or_panic
+  end
+  assert_eq ["news:one", "news:two", "news:bye"], got
+  # the connection runs commands again
+  assert_eq "PONG", conn.ping.or_panic
+  publisher.close
+end
+
+test "psubscribe yields the pattern a message matched" do
+  conn = connect
+  publisher = Connection.connect(URL).or_panic
+  got = [] of String
+  group do |g|
+    g.spawn do
+      while publisher.run(["PUBSUB", "NUMPAT"]).or_panic == 0_i64
+        sleep(5)
+      end
+      publisher.publish("orders.eu", "1").or_panic
+      publisher.publish("orders.us", "2").or_panic
+      0
+    end
+    conn.psubscribe(["orders.*"]) do |message, sub|
+      got << "#{message.pattern}|#{message.channel}|#{message.payload}"
+      sub.punsubscribe if got.size == 2
+    end.or_panic
+  end
+  assert_eq ["orders.*|orders.eu|1", "orders.*|orders.us|2"], got
+  publisher.close
+end
+
+test "another task ends a subscription" do
+  conn = Connection.connect("#{URL}?read_timeout=0.05").or_panic
+  sub = conn.subscription
+  sub.subscribe("a", "b").or_panic
+  sub.psubscribe("c*").or_panic
+  count = 0
+  group do |g|
+    g.spawn do
+      # longer than the read timeout, which a subscription does not keep
+      sleep(150)
+      sub.unsubscribe.or_panic
+      sub.punsubscribe.or_panic
+      0
+    end
+    sub.each { |message| count += 1 }.or_panic
+  end
+  assert_eq 0, count
+  assert_eq 0_i64, sub.count
+  assert_eq "PONG", conn.ping.or_panic
+  # and the read timeout is back
+  assert conn.blpop(["nothing"], 1.0).is_a?(ConnectionError)
+end
