@@ -1,0 +1,55 @@
+# The two ways a Redis call fails, as values (SPEC.md III.1): the server
+# answered with an error reply, or the connection could not carry the
+# command and its reply.
+module redis/errors
+
+# The server's error reply, `-WRONGTYPE Operation against a key holding the
+# wrong kind of value`. `kind` is its first word (`ERR`, `WRONGTYPE`,
+# `NOAUTH`, `NOSCRIPT`, `EXECABORT`, ...), `message` the whole line.
+#
+# The connection is still in step with the server after one: the command
+# failed, the connection did not.
+pub class CommandError
+  getter kind : String
+  getter text : String
+
+  def initialize(@text : String)
+    space = @text.index(' ')
+    @kind = space ? @text[0, space] : @text
+  end
+
+  # The error as it appears among replies: `#<CommandError ERR ...>`.
+  def inspect : String
+    "#<CommandError #{@text}>"
+  end
+
+  def to_s : String
+    @text
+  end
+end
+
+impl Error for CommandError
+  def message : String
+    @text
+  end
+end
+
+# The connection failed: it could not be opened, the socket or TLS session
+# failed, the server closed it, or it sent bytes that are not RESP. The
+# connection is out of step with the server after one and is closed;
+# `Client` opens another for the next command.
+pub class ConnectionError
+  getter reason : String
+
+  def initialize(@reason : String)
+  end
+end
+
+impl Error for ConnectionError
+  def message : String
+    @reason
+  end
+end
+
+# What any command can fail with.
+pub alias Failure = CommandError | ConnectionError

@@ -1,0 +1,20 @@
+# A RESP2 reply, as `Connection#run` answers it.
+module redis/value
+
+import redis/errors::{CommandError}
+
+# A reply: a bulk or simple string, an integer, nil (a null bulk string or
+# a null array), or an array of replies. A `CommandError` is a member so
+# that an error inside an array - one command of an `EXEC` or of a
+# pipeline - keeps its place; at the top it is what `!` propagates.
+pub alias Value = Nil | String | Int64 | Array(Value) | CommandError
+
+# One entry of a stream: its ID and its fields, in the order they were
+# added.
+pub struct StreamEntry
+  getter id : String
+  getter fields : Hash(String, String)
+
+  def initialize(@id : String, @fields : Hash(String, String))
+  end
+end
