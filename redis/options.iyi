@@ -1,0 +1,154 @@
+# Where a Redis server is and how to talk to it, read from a URL.
+module redis/options
+
+import std/text
+import std/uri::{URI}
+import redis/errors::{ConnectionError}
+
+# A connection's and a pool's settings. `Options.parse` reads them from a
+# URL:
+#
+# ```
+# redis://localhost:6379/0
+# redis://:password@example.com/3
+# redis://user:password@example.com?connect_timeout=2&max_pool_size=50
+# rediss://example.com/0?ca_file=/etc/ssl/redis-ca.pem
+# unix:///var/run/redis.sock?db=2
+# ```
+#
+# `redis` is TCP, `rediss` TCP under TLS, `unix` a Unix socket at the
+# URL's path. The path of a TCP URL is the database (`db` in the query for
+# a Unix socket). A user and a password are sent with `AUTH`.
+#
+# The query takes:
+#
+# | Name | Default | |
+# |---|---|---|
+# | `connect_timeout` | 5 | seconds to connect, the TLS handshake included; 0 waits as long as the system does |
+# | `read_timeout` | none | seconds a reply may take; a blocking command (`BLPOP`, `XREAD BLOCK`) waits that long at most too |
+# | `write_timeout` | none | seconds a command may take to send |
+# | `client_name` | none | sent with `CLIENT SETNAME` |
+# | `ca_file` | none | PEM roots a `rediss` server's chain must reach, instead of the system's |
+# | `db` | 0 | the database, for a Unix socket |
+# | `max_pool_size` | 25 | connections a `Client` opens at most |
+# | `max_idle_pool_size` | 25 | connections a `Client` keeps open when idle |
+# | `checkout_timeout` | 5 | seconds a `Client` waits for a free connection when all are in use |
+#
+# A name not in this table is refused, so that a typo is not silently a
+# default.
+pub class Options
+  DEFAULT_URL = "redis://localhost:6379"
+  KNOWN       = ["connect_timeout", "read_timeout", "write_timeout", "client_name", "ca_file", "db",
+                 "max_pool_size", "max_idle_pool_size", "checkout_timeout"]
+
+  property host : String = "localhost"
+  property port : Int32 = 6379
+  # The Unix socket's path; nil for TCP.
+  property unix_path : String? = nil
+  property tls : Bool = false
+  property username : String? = nil
+  property password : String? = nil
+  property db : Int32 = 0
+  property client_name : String? = nil
+  property ca_file : String? = nil
+  # Milliseconds; nil waits as long as the system does.
+  property connect_timeout_ms : Int32? = 5000
+  property read_timeout_ms : Int32? = nil
+  property write_timeout_ms : Int32? = nil
+  property max_pool_size : Int32 = 25
+  property max_idle_pool_size : Int32 = 25
+  # Milliseconds; nil waits as long as it takes.
+  property checkout_timeout_ms : Int32? = 5000
+
+  def initialize
+  end
+
+  # The options *url* names; see the class's comment.
+  def self.parse(url : String) : Options | ConnectionError
+    uri = URI.parse?(url)
+    return ConnectionError.new("#{url.inspect} is not a URL") unless uri
+    options = Options.new
+    case uri.scheme
+    when "redis"
+    when "rediss"
+      options.tls = true
+    when "unix"
+      return ConnectionError.new("#{url.inspect} names no socket path") if uri.path.empty?
+      options.unix_path = uri.path
+    else
+      return ConnectionError.new("#{url.inspect}: the scheme is not redis, rediss or unix")
+    end
+    if host = uri.hostname
+      options.host = host unless host.empty?
+    end
+    if port = uri.port
+      options.port = port
+    end
+    user = uri.user
+    options.username = user unless user.nil? || user.empty?
+    options.password = uri.password
+    if options.unix_path.nil?
+      db = uri.path.lchop('/')
+      options.set("db", db)! unless db.empty?
+    end
+    uri.query_params.each do |name, value|
+      failure = options.set(name, value)
+      return failure if failure
+    end
+    options
+  end
+
+  # The options in the environment variable *name*, `redis://localhost:6379`
+  # when it is not set.
+  def self.from_env(name : String = "REDIS_URL") : Options | ConnectionError
+    parse(Program.env(name) || DEFAULT_URL)
+  end
+
+  # Sets the query parameter *name*; the refusal when it is unknown or its
+  # value is not one it takes.
+  def set(name : String, value : String) : Nil | ConnectionError
+    case name
+    when "connect_timeout"    then @connect_timeout_ms = Options.timeout(name, value)!
+    when "read_timeout"       then @read_timeout_ms = Options.timeout(name, value)!
+    when "write_timeout"      then @write_timeout_ms = Options.timeout(name, value)!
+    when "checkout_timeout"   then @checkout_timeout_ms = Options.timeout(name, value)!
+    when "client_name"        then @client_name = value
+    when "ca_file"            then @ca_file = value
+    when "db"                 then @db = Options.count(name, value, 0)!
+    when "max_pool_size"      then @max_pool_size = Options.count(name, value, 1)!
+    when "max_idle_pool_size" then @max_idle_pool_size = Options.count(name, value, 0)!
+    else
+      return ConnectionError.new("unknown option #{name.inspect}; known: #{KNOWN.join(", ")}")
+    end
+    nil
+  end
+
+  # Seconds as milliseconds; nil for 0, no bound.
+  def self.timeout(name : String, value : String) : Int32? | ConnectionError
+    seconds = value.to_f?
+    return Options.bad(name, value) unless seconds && seconds >= 0 && seconds < 2000000
+    return nil if seconds == 0
+    ms = (seconds * 1000).round.to_i
+    ms < 1 ? 1 : ms
+  end
+
+  # A whole number no less than *least*.
+  def self.count(name : String, value : String, least : Int32) : Int32 | ConnectionError
+    number = value.to_i?
+    return Options.bad(name, value) unless number && number >= least
+    number
+  end
+
+  def self.bad(name : String, value : String) : ConnectionError
+    ConnectionError.new("option #{name}=#{value.inspect} is not a value it takes")
+  end
+
+  # Where the server is, as a message names it.
+  def address : String
+    if path = @unix_path
+      path
+    else
+      "#{@host}:#{@port}"
+    end
+  end
+end

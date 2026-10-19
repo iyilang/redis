@@ -1,0 +1,70 @@
+# What a URL says, with no server.
+module redis/options_test
+
+import redis/errors::{ConnectionError}
+import redis/options::{Options}
+
+def refusal(url : String) : String
+  parsed = Options.parse(url)
+  assert parsed.is_a?(ConnectionError), "#{url} was accepted"
+  parsed.as(ConnectionError).message
+end
+
+test "the defaults" do
+  o = Options.parse("redis://").or_panic
+  assert_eq "localhost", o.host
+  assert_eq 6379, o.port
+  assert_eq 0, o.db
+  assert_eq false, o.tls
+  assert_nil o.username
+  assert_nil o.password
+  assert_eq 5000, o.connect_timeout_ms
+  assert_nil o.read_timeout_ms
+  assert_eq 25, o.max_pool_size
+  assert_eq 5000, o.checkout_timeout_ms
+end
+
+test "host, port, database, credentials" do
+  o = Options.parse("rediss://user:p%40ss@cache.example.com:6380/3").or_panic
+  assert_eq true, o.tls
+  assert_eq "cache.example.com", o.host
+  assert_eq 6380, o.port
+  assert_eq 3, o.db
+  assert_eq "user", o.username
+  assert_eq "p@ss", o.password
+  assert_eq "cache.example.com:6380", o.address
+  p = Options.parse("redis://:secret@[::1]/").or_panic
+  assert_nil p.username
+  assert_eq "secret", p.password
+  assert_eq "::1", p.host
+  assert_eq 0, p.db
+end
+
+test "a Unix socket" do
+  o = Options.parse("unix:///var/run/redis.sock?db=2").or_panic
+  assert_eq "/var/run/redis.sock", o.unix_path
+  assert_eq 2, o.db
+  assert_eq "/var/run/redis.sock", o.address
+end
+
+test "the query" do
+  o = Options.parse("redis://h/1?connect_timeout=0.5&read_timeout=2&write_timeout=0&client_name=app&ca_file=ca.pem&max_pool_size=3&max_idle_pool_size=0&checkout_timeout=0").or_panic
+  assert_eq 500, o.connect_timeout_ms
+  assert_eq 2000, o.read_timeout_ms
+  assert_nil o.write_timeout_ms
+  assert_eq "app", o.client_name
+  assert_eq "ca.pem", o.ca_file
+  assert_eq 3, o.max_pool_size
+  assert_eq 0, o.max_idle_pool_size
+  assert_nil o.checkout_timeout_ms
+end
+
+test "what is refused" do
+  assert_eq "\"http://h\": the scheme is not redis, rediss or unix", refusal("http://h")
+  assert_eq "\"unix://\" names no socket path", refusal("unix://")
+  assert_eq "option db=\"x\" is not a value it takes", refusal("redis://h/x")
+  assert_eq "option max_pool_size=\"0\" is not a value it takes", refusal("redis://h?max_pool_size=0")
+  assert_eq "option read_timeout=\"-1\" is not a value it takes", refusal("redis://h?read_timeout=-1")
+  assert_includes refusal("redis://h?keepalive=true"), "unknown option \"keepalive\""
+  assert_eq "\"redis://exa mple\" is not a URL", refusal("redis://exa mple")
+end
