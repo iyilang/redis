@@ -1,0 +1,203 @@
+# A pool of connections, for many tasks at once.
+module redis/client
+
+import redis/commands::{Commands}
+import redis/connection::{Connection}
+import redis/errors::{CommandError, ConnectionError, Failure}
+import redis/options::{Options}
+import redis/pipeline::{Pipeline, Transaction}
+import redis/subscription::{Subscription, Message}
+import redis/value::{Value}
+
+# Every command of `Commands`, each run on a connection taken from a pool
+# and given back after: any number of tasks may share one client. It opens
+# a connection when every open one is busy, up to `max_pool_size`, and
+# keeps `max_idle_pool_size` of them open when they are not (see
+# `Options`); a task finding `max_pool_size` busy waits up to
+# `checkout_timeout` for one.
+#
+# A command that fails with a `ConnectionError` on a connection taken from
+# the idle ones is sent again on another: a connection the server closed
+# while it was idle - a `timeout`, a restart - fails its first command.
+# Pipelines and transactions are not sent again.
+#
+# ```
+# redis = Redis::Client::Client.connect("redis://localhost:6379/0")!
+# redis.set("greeting", "hello")!
+# redis.get("greeting")! # => "hello"
+# ```
+pub class Client < Commands
+  getter options : Options
+  # A slot per connection the pool may open: an idle connection, or nil
+  # for one not open.
+  @slots : Channel(Connection?)
+  @idle = 0
+  @closed = false
+
+  def initialize(@options : Options)
+    @slots = Channel(Connection?).new(@options.max_pool_size)
+    @options.max_pool_size.times { @slots.put_now(nil) }
+  end
+
+  # A client of the server *url* names (see `Options`), with one connection
+  # open: a server that cannot be reached, or refuses the password, is
+  # known here rather than at the first command.
+  def self.connect(url : String) : Client | Failure
+    connect(Options.parse(url)!)
+  end
+
+  def self.connect(options : Options) : Client | Failure
+    client = Client.new(options)
+    client.with_connection { |connection| nil }!
+    client
+  end
+
+  # A client of the server the environment variable *name* names,
+  # `redis://localhost:6379` when it is not set.
+  def self.from_env(name : String = "REDIS_URL") : Client | Failure
+    connect(Options.from_env(name)!)
+  end
+
+  def run(command : Array(String)) : Value | ConnectionError
+    attempts = 0
+    while true
+      taken = checkout
+      return taken unless taken.is_a?(Tuple(Connection, Bool))
+      connection, reused = taken
+      reply = connection.run(command)
+      checkin(connection)
+      attempts += 1
+      return reply unless reply.is_a?(ConnectionError) && reused && attempts <= @options.max_pool_size
+    end
+  end
+
+  # Yields a connection of the pool to the block, the task's own until the
+  # block ends, and answers what the block answers: for commands that need
+  # one connection from one to the next, such as `WATCH` and `multi`.
+  #
+  # ```
+  # redis.with_connection do |conn|
+  #   conn.watch("balance")!
+  #   balance = (conn.get("balance")! || "0").to_i
+  #   conn.multi { |txn| txn.set("balance", (balance - 10).to_s) }
+  # end!
+  # ```
+  def with_connection(& : Connection -> T) : T | Failure forall T
+    taken = checkout
+    return taken unless taken.is_a?(Tuple(Connection, Bool))
+    connection = taken[0]
+    defer checkin(connection)
+    yield connection
+  end
+
+  # `Connection#pipeline` on a connection of the pool.
+  def pipeline(& : Pipeline -> Nil) : Array(Value) | Failure
+    taken = checkout
+    return taken unless taken.is_a?(Tuple(Connection, Bool))
+    connection = taken[0]
+    defer checkin(connection)
+    connection.pipeline { |pipe| yield pipe }
+  end
+
+  # `Connection#multi` on a connection of the pool.
+  def multi(& : Transaction -> Nil) : Array(Value)? | Failure
+    taken = checkout
+    return taken unless taken.is_a?(Tuple(Connection, Bool))
+    connection = taken[0]
+    defer checkin(connection)
+    connection.multi { |txn| yield txn }
+  end
+
+  # `Connection#subscribe` on a connection of its own, opened for it and
+  # closed when every channel and pattern is unsubscribed: a subscribed
+  # connection runs no other command, and the pool's are for those.
+  def subscribe(channels : Array(String), & : Message, Subscription -> Nil) : Nil | Failure
+    connection = Connection.connect(@options)!
+    defer connection.close
+    connection.subscribe(channels) { |message, sub| yield message, sub }
+  end
+
+  # `Connection#psubscribe` on a connection of its own, as `subscribe`.
+  def psubscribe(patterns : Array(String), & : Message, Subscription -> Nil) : Nil | Failure
+    connection = Connection.connect(@options)!
+    defer connection.close
+    connection.psubscribe(patterns) { |message, sub| yield message, sub }
+  end
+
+  # Closes the idle connections, and each busy one when it is given back;
+  # a command after answers a `ConnectionError`.
+  def close : Nil
+    return if @closed
+    @closed = true
+    @slots.close
+    while true
+      slot = @slots.receive
+      case slot
+      when Connection then slot.close
+      when Nil
+      else break
+      end
+    end
+    @idle = 0
+    nil
+  end
+
+  def closed? : Bool
+    @closed
+  end
+
+  # How many connections are open and idle.
+  def idle : Int32
+    @idle
+  end
+
+  # A connection for this task, and whether it was an idle one rather than
+  # opened for it.
+  private def checkout : Tuple(Connection, Bool) | Failure
+    return ConnectionError.new("the client is closed") if @closed
+    slot = take_slot!
+    if slot.is_a?(Connection)
+      @idle -= 1
+      return {slot, true} unless slot.closed?
+    end
+    opened = Connection.connect(@options)
+    if opened.is_a?(Connection)
+      {opened, false}
+    else
+      @slots.put_now(nil)
+      opened
+    end
+  end
+
+  private def take_slot : Connection? | ConnectionError
+    if (ms = @options.checkout_timeout_ms) && !@slots.receive_ready?
+      slot = nil.as(Connection? | ChannelClosed | Cancelled | Bool)
+      select
+      when taken = @slots.receive
+        slot = taken
+      when timeout(ms)
+        slot = false
+      end
+    else
+      slot = @slots.receive
+    end
+    case slot
+    when Connection, Nil then slot
+    when ChannelClosed   then ConnectionError.new("the client is closed")
+    when Cancelled       then ConnectionError.new("the wait for a connection was cancelled")
+    else                      ConnectionError.new("no connection was free within the checkout timeout (#{@options.checkout_timeout_ms} ms, max_pool_size #{@options.max_pool_size})")
+    end
+  end
+
+  private def checkin(connection : Connection) : Nil
+    connection.unwatch if connection.watching? && !connection.closed?
+    if @closed || connection.closed? || connection.db != @options.db || @idle >= @options.max_idle_pool_size
+      connection.close
+      @slots.put_now(nil) unless @closed
+    else
+      @idle += 1
+      @slots.put_now(connection)
+    end
+    nil
+  end
+end

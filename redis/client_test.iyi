@@ -1,0 +1,154 @@
+# The pool against a server: `REDIS_TEST_URL`, or database 15 on
+# localhost. The database is emptied first.
+module redis/client_test
+
+import redis/client::{Client}
+import redis/connection::{Connection}
+import redis/errors::{CommandError, ConnectionError}
+import redis/value::{Value}
+
+URL = Program.env("REDIS_TEST_URL") || "redis://localhost:6379/15"
+
+def client(query : String = "") : Client
+  url = query.empty? ? URL : "#{URL}?#{query}"
+  redis = Client.connect(url).or_panic
+  redis.flushdb.or_panic
+  redis
+end
+
+test "tasks share the pool, opening no more than max_pool_size" do
+  redis = client("max_pool_size=4")
+  group do |g|
+    40.times do |i|
+      g.spawn do
+        redis.with_connection do |conn|
+          conn.incr("counter").or_panic
+          # hold the connection across a wait, so that others need more
+          sleep(5)
+          conn.sadd("clients", conn.run(["CLIENT", "ID"]).or_panic.as(Int64).to_s).or_panic
+        end.or_panic
+        0
+      end
+    end
+  end
+  assert_eq "40", redis.get("counter").or_panic
+  assert_eq 4_i64, redis.scard("clients").or_panic
+  assert_eq 4, redis.idle
+end
+
+test "a task waits for a busy pool, up to checkout_timeout" do
+  redis = client("max_pool_size=1&checkout_timeout=0.05")
+  waited = nil.as(Value | ConnectionError)
+  timed_out = nil.as(Value | ConnectionError)
+  group do |g|
+    g.spawn do
+      redis.with_connection { |conn| sleep(200) }.or_panic
+      0
+    end
+    g.spawn do
+      sleep(10)
+      timed_out = redis.run(["PING"])
+      0
+    end
+  end
+  assert timed_out.is_a?(ConnectionError), timed_out.inspect
+  assert_includes timed_out.as(ConnectionError).message, "no connection was free"
+  patient = client("max_pool_size=1&checkout_timeout=0")
+  group do |g|
+    g.spawn do
+      patient.with_connection { |conn| sleep(100) }.or_panic
+      0
+    end
+    g.spawn do
+      sleep(10)
+      waited = patient.run(["PING"])
+      0
+    end
+  end
+  assert_eq "PONG", waited
+end
+
+test "a command on an idle connection the server closed is sent again" do
+  redis = client("max_pool_size=2")
+  id = redis.run(["CLIENT", "ID"]).or_panic.as(Int64)
+  killer = Connection.connect(URL).or_panic
+  killer.run(["CLIENT", "KILL", "ID", id.to_s]).or_panic
+  killer.close
+  assert_eq 1_i64, redis.incr("once").or_panic
+  assert_ne id, redis.run(["CLIENT", "ID"]).or_panic
+end
+
+test "max_idle_pool_size closes what it does not keep" do
+  redis = client("max_idle_pool_size=0")
+  assert_eq "PONG", redis.ping.or_panic
+  assert_eq 0, redis.idle
+end
+
+test "a connection given back on another database is closed, not reused" do
+  redis = client("max_pool_size=1")
+  redis.with_connection do |conn|
+    conn.select_db(14).or_panic
+    conn.set("elsewhere", "x").or_panic
+  end.or_panic
+  assert_nil redis.get("elsewhere").or_panic
+  assert_includes redis.run(["CLIENT", "INFO"]).or_panic.as(String), "db=#{redis.options.db}"
+  redis.with_connection { |conn| conn.select_db(14).or_panic; conn.del("elsewhere").or_panic }.or_panic
+end
+
+# Watches *key* on a connection of the pool and leaves before `multi`.
+def watch_and_leave(redis : Client, key : String) : Nil | ConnectionError
+  redis.with_connection do |conn|
+    conn.watch(key).or_panic
+    ConnectionError.new("left").as(Nil | ConnectionError)!
+  end.or_panic
+  nil
+end
+
+test "a connection given back while watching is unwatched" do
+  redis = client("max_pool_size=1")
+  redis.set("watched", "1").or_panic
+  watch_and_leave(redis, "watched")
+  other = Connection.connect(URL).or_panic
+  other.set("watched", "2").or_panic
+  other.close
+  # the same, only, connection: its WATCH must not abort this
+  assert_eq ["OK"] of Value, redis.multi { |txn| txn.set("after", "x") }.or_panic
+end
+
+test "pipelines, transactions and subscriptions through the pool" do
+  redis = client
+  assert_eq [1_i64, 2_i64] of Value, redis.pipeline { |pipe| pipe.incr("p"); pipe.incr("p") }.or_panic
+  assert_eq ["OK", "v"] of Value, redis.multi { |txn| txn.set("t", "v"); txn.get("t") }.or_panic
+  assert_eq "v", redis.with_connection { |conn| conn.get("t").or_panic }.or_panic
+  got = [] of String
+  group do |g|
+    g.spawn do
+      while redis.publish("ch", "hi").or_panic == 0
+        sleep(5)
+      end
+      0
+    end
+    redis.subscribe(["ch"]) do |message, sub|
+      got << message.payload
+      sub.unsubscribe
+    end.or_panic
+  end
+  assert_eq ["hi"], got
+end
+
+test "a client that cannot connect says so at connect" do
+  refused = Client.connect("redis://127.0.0.1:1/0?connect_timeout=1")
+  assert refused.is_a?(ConnectionError), refused.inspect
+  wrong = Client.connect("redis://:wrong@localhost:6379/15")
+  assert wrong.is_a?(CommandError), wrong.inspect
+  bad = Client.connect("redis://localhost:6379/0?pool_size=3")
+  assert_includes bad.as(ConnectionError).message, "unknown option \"pool_size\""
+end
+
+test "a closed client refuses commands" do
+  redis = client
+  redis.close
+  assert redis.closed?
+  assert_eq 0, redis.idle
+  assert_eq "the client is closed", redis.ping.as(ConnectionError).message
+end

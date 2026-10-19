@@ -1,0 +1,279 @@
+# Every command against a server: `REDIS_TEST_URL`, or database 15 on
+# localhost. The database is emptied first.
+module redis/commands_test
+
+import redis/args::{Side}
+import redis/client::{Client}
+import redis/errors::{CommandError, ConnectionError}
+import redis/value::{Value, StreamEntry}
+
+URL = Program.env("REDIS_TEST_URL") || "redis://localhost:6379/15"
+
+def redis : Client
+  client = Client.connect(URL).or_panic
+  client.flushdb.or_panic
+  client
+end
+
+test "strings" do
+  r = redis
+  assert_eq true, r.set("s", "v").or_panic
+  assert_eq "v", r.get("s").or_panic
+  assert_nil r.get("missing").or_panic
+  assert_eq false, r.set("s", "w", nx: true).or_panic
+  assert_eq false, r.set("absent", "w", xx: true).or_panic
+  assert_eq true, r.set("s", "w", xx: true, ex: 100).or_panic
+  assert r.ttl("s").or_panic > 90
+  assert_eq true, r.set("s", "x", keepttl: true).or_panic
+  assert r.ttl("s").or_panic > 90
+  assert_eq true, r.setnx("n", "1").or_panic
+  assert_eq false, r.setnx("n", "2").or_panic
+  assert_eq 2_i64, r.incr("n").or_panic
+  assert_eq 12_i64, r.incrby("n", 10).or_panic
+  assert_eq 11_i64, r.decr("n").or_panic
+  assert_eq 1_i64, r.decrby("n", 10).or_panic
+  assert_in_delta 3.5, r.incrbyfloat("f", 3.5).or_panic, 1e-9
+  assert_eq 5_i64, r.append("a", "hello").or_panic
+  assert_eq 5_i64, r.strlen("a").or_panic
+  assert_eq "ell", r.getrange("a", 1, 3).or_panic
+  assert_eq 5_i64, r.setrange("a", 0, "J").or_panic
+  assert_eq "Jello", r.getset("a", "new").or_panic
+  assert_eq "new", r.getdel("a").or_panic
+  assert_nil r.get("a").or_panic
+  r.setex("e", 100, "v").or_panic
+  assert r.ttl("e").or_panic > 90
+  r.psetex("pe", 100000, "v").or_panic
+  assert r.pttl("pe").or_panic > 90000
+  assert_eq "v", r.getex("e", persist: true).or_panic
+  assert_eq -1_i64, r.ttl("e").or_panic
+  r.mset({"m1" => "1", "m2" => "2"}).or_panic
+  assert_eq ["1", "2", nil], r.mget("m1", "m2", "m3").or_panic
+  assert_eq ["1"] of String?, r.mget(["m1"]).or_panic
+  assert_eq false, r.msetnx({"m1" => "x", "m4" => "4"}).or_panic
+  assert_eq true, r.msetnx({"m5" => "5", "m6" => "6"}).or_panic
+  binary = "a\r\nb\u0000c"
+  r.set("bin", binary).or_panic
+  assert_eq binary, r.get("bin").or_panic
+end
+
+test "keys" do
+  r = redis
+  r.mset({"k1" => "1", "k2" => "2", "k3" => "3", "other" => "4"}).or_panic
+  assert_eq 2_i64, r.exists("k1", "k2", "nope").or_panic
+  assert_eq ["k1", "k2", "k3"], r.keys("k*").or_panic.sorted
+  assert_eq "string", r.key_type("k1").or_panic
+  assert_eq "none", r.key_type("nope").or_panic
+  assert_eq true, r.expire("k1", 100).or_panic
+  assert_eq false, r.expire("nope", 100).or_panic
+  assert_eq true, r.persist("k1").or_panic
+  assert_eq true, r.pexpire("k1", 100000).or_panic
+  assert_eq true, r.expireat("k2", 4102444800).or_panic
+  assert_eq true, r.pexpireat("k3", 4102444800000).or_panic
+  assert_eq -2_i64, r.ttl("nope").or_panic
+  r.rename("other", "renamed").or_panic
+  assert_eq false, r.renamenx("renamed", "k1").or_panic
+  assert_eq 4_i64, r.dbsize.or_panic
+  assert r.randomkey.or_panic.is_a?(String)
+  assert_eq 2_i64, r.del("k1", "k2").or_panic
+  assert_eq 1_i64, r.unlink(["k3"]).or_panic
+  scanned = [] of String
+  r.mset({"s1" => "1", "s2" => "2", "s3" => "3"}).or_panic
+  r.scan_each(match: "s*", count: 1) { |key| scanned << key }.or_panic
+  assert_eq ["s1", "s2", "s3"], scanned.uniq.sorted
+  r.sadd("aset", "x").or_panic
+  typed = [] of String
+  r.scan_each(type: "set") { |key| typed << key }.or_panic
+  assert_eq ["aset"], typed
+  assert_eq "PONG", r.ping.or_panic
+  assert_eq "hi", r.ping("hi").or_panic
+  assert_eq "echo", r.echo("echo").or_panic
+  assert_includes r.info("server").or_panic, "redis_version"
+end
+
+test "lists" do
+  r = redis
+  assert_eq 3_i64, r.rpush("l", "a", "b", "c").or_panic
+  assert_eq 5_i64, r.lpush("l", ["z", "y"]).or_panic
+  assert_eq ["y", "z", "a", "b", "c"], r.lrange("l", 0, -1).or_panic
+  assert_eq 0_i64, r.lpushx("nolist", "a").or_panic
+  assert_eq 6_i64, r.rpushx("l", "d").or_panic
+  assert_eq 6_i64, r.llen("l").or_panic
+  assert_eq "a", r.lindex("l", 2).or_panic
+  r.lset("l", 2, "A").or_panic
+  assert_eq "y", r.lpop("l").or_panic
+  assert_eq "d", r.rpop("l").or_panic
+  assert_eq ["z", "A"], r.lpop("l", 2).or_panic
+  assert_nil r.lpop("nolist", 2).or_panic
+  assert_eq ["c"], r.rpop("l", 1).or_panic
+  assert_eq 2_i64, r.linsert("l", "b", "B", before: true).or_panic
+  assert_eq 3_i64, r.linsert("l", "b", "b2", before: false).or_panic
+  assert_eq -1_i64, r.linsert("l", "zz", "x", before: true).or_panic
+  assert_eq ["B", "b", "b2"], r.lrange("l", 0, -1).or_panic
+  r.rpush("l", "b").or_panic
+  assert_eq 2_i64, r.lrem("l", 0, "b").or_panic
+  r.ltrim("l", 0, 0).or_panic
+  assert_eq ["B"], r.lrange("l", 0, -1).or_panic
+  assert_eq "B", r.lmove("l", "l2", Side::Left, Side::Right).or_panic
+  assert_eq({"l2", "B"}, r.blpop(["l", "l2"], 1.0).or_panic)
+  assert_nil r.brpop(["l"], 0.05).or_panic
+  r.rpush("l", "x").or_panic
+  assert_eq "x", r.blmove("l", "l3", Side::Right, Side::Left, 0.1).or_panic
+  assert_nil r.blmove("l", "l3", Side::Right, Side::Left, 0.05).or_panic
+end
+
+test "hashes" do
+  r = redis
+  assert_eq 1_i64, r.hset("h", "a", "1").or_panic
+  assert_eq 2_i64, r.hset("h", {"b" => "2", "c" => "3"}).or_panic
+  assert_eq false, r.hsetnx("h", "a", "x").or_panic
+  assert_eq "1", r.hget("h", "a").or_panic
+  assert_nil r.hget("h", "nope").or_panic
+  assert_eq ["1", nil, "3"], r.hmget("h", "a", "nope", "c").or_panic
+  assert_eq({"a" => "1", "b" => "2", "c" => "3"}, r.hgetall("h").or_panic)
+  assert_eq ["a", "b", "c"], r.hkeys("h").or_panic
+  assert_eq ["1", "2", "3"], r.hvals("h").or_panic
+  assert_eq 3_i64, r.hlen("h").or_panic
+  assert_eq true, r.hexists("h", "a").or_panic
+  assert_eq 11_i64, r.hincrby("h", "a", 10).or_panic
+  assert_in_delta 2.5, r.hincrbyfloat("h", "b", 0.5).or_panic, 1e-9
+  assert_eq 3_i64, r.hstrlen("h", "b").or_panic
+  assert_eq 2_i64, r.hdel("h", "a", "b").or_panic
+  assert_eq({} of String => String, r.hgetall("nohash").or_panic)
+  r.hset("big", (1..300).to_a.to_h { |i| {"f#{i}", i.to_s} }).or_panic
+  seen = {} of String => String
+  r.hscan_each("big", count: 50) { |field, value| seen[field] = value }.or_panic
+  assert_eq 300, seen.size
+  assert_eq "7", seen["f7"]
+end
+
+test "sets" do
+  r = redis
+  assert_eq 3_i64, r.sadd("a", "1", "2", "3").or_panic
+  assert_eq 1_i64, r.sadd("a", ["3", "4"]).or_panic
+  r.sadd("b", "3", "4", "5").or_panic
+  assert_eq ["1", "2", "3", "4"], r.smembers("a").or_panic.sorted
+  assert_eq true, r.sismember("a", "1").or_panic
+  assert_eq [true, false], r.smismember("a", ["1", "9"]).or_panic
+  assert_eq 4_i64, r.scard("a").or_panic
+  assert_eq ["3", "4"], r.sinter("a", "b").or_panic.sorted
+  assert_eq ["1", "2", "3", "4", "5"], r.sunion(["a", "b"]).or_panic.sorted
+  assert_eq ["1", "2"], r.sdiff("a", "b").or_panic.sorted
+  assert_eq 2_i64, r.sinterstore("i", ["a", "b"]).or_panic
+  assert_eq 5_i64, r.sunionstore("u", ["a", "b"]).or_panic
+  assert_eq 2_i64, r.sdiffstore("d", ["a", "b"]).or_panic
+  assert_eq true, r.smove("a", "b", "1").or_panic
+  assert_eq 1_i64, r.srem("a", "2", "nope").or_panic
+  assert_includes ["3", "4"], r.srandmember("a").or_panic.as(String)
+  assert_eq 2, r.srandmember("a", 5).or_panic.size
+  assert_eq 4, r.srandmember("a", -4).or_panic.size
+  popped = r.spop("a").or_panic
+  assert_includes ["3", "4"], popped.as(String)
+  assert_eq 1, r.spop("a", 5).or_panic.size
+  assert_nil r.spop("a").or_panic
+  members = [] of String
+  r.sscan_each("u") { |member| members << member }.or_panic
+  assert_eq ["1", "2", "3", "4", "5"], members.sorted
+end
+
+test "sorted sets" do
+  r = redis
+  assert_eq 1_i64, r.zadd("z", 1.0, "a").or_panic
+  assert_eq 2_i64, r.zadd("z", {"b" => 2.0, "c" => 3.0}).or_panic
+  assert_eq 0_i64, r.zadd("z", 5.0, "a", nx: true).or_panic
+  assert_eq 1_i64, r.zadd("z", 0.5, "a", ch: true).or_panic
+  assert_eq 0_i64, r.zadd("z", 9.0, "a", lt: true, ch: true).or_panic
+  r.zadd("z", Float64::INFINITY, "top").or_panic
+  assert_eq Float64::INFINITY, r.zscore("z", "top").or_panic
+  assert_eq 0.5, r.zscore("z", "a").or_panic
+  assert_nil r.zscore("z", "nope").or_panic
+  assert_in_delta 2.5, r.zincrby("z", 0.5, "b").or_panic, 1e-9
+  assert_eq 4_i64, r.zcard("z").or_panic
+  assert_eq 2_i64, r.zcount("z", "(0.5", "3").or_panic
+  assert_eq ["a", "b", "c", "top"], r.zrange("z", 0, -1).or_panic
+  assert_eq ["top", "c"], r.zrange("z", 0, 1, rev: true).or_panic
+  assert_eq [{"a", 0.5}, {"b", 2.5}], r.zrange_with_scores("z", 0, 1).or_panic
+  assert_eq [{"top", Float64::INFINITY}], r.zrange_with_scores("z", 0, 0, rev: true).or_panic
+  assert_eq ["b", "c"], r.zrangebyscore("z", "1", "3").or_panic
+  assert_eq ["c"], r.zrangebyscore("z", "-inf", "+inf", offset: 2, count: 1).or_panic
+  assert_eq ["c", "b"], r.zrevrangebyscore("z", "3", "1").or_panic
+  assert_eq 0_i64, r.zrank("z", "a").or_panic
+  assert_nil r.zrank("z", "nope").or_panic
+  assert_eq 0_i64, r.zrevrank("z", "top").or_panic
+  assert_eq({"a", 0.5}, r.zpopmin("z").or_panic)
+  assert_eq [{"top", Float64::INFINITY}], r.zpopmax("z", 1).or_panic
+  assert_eq [{"b", 2.5}], r.zpopmin("z", 1).or_panic
+  assert_eq({"c", 3.0}, r.zpopmax("z").or_panic)
+  assert_nil r.zpopmin("z").or_panic
+  r.zadd("y", {"a" => 1.0, "b" => 2.0, "c" => 3.0, "d" => 4.0}).or_panic
+  assert_eq 1_i64, r.zrem("y", "a", "nope").or_panic
+  assert_eq 1_i64, r.zremrangebyscore("y", "-inf", "2").or_panic
+  assert_eq 1_i64, r.zremrangebyrank("y", 0, 0).or_panic
+  scored = {} of String => Float64
+  r.zscan_each("y") { |member, score| scored[member] = score }.or_panic
+  assert_eq({"d" => 4.0}, scored)
+end
+
+test "hyperloglog, pub/sub without subscribers, scripting" do
+  r = redis
+  assert_eq true, r.pfadd("hll", "a", "b", "c").or_panic
+  assert_eq false, r.pfadd("hll", "a").or_panic
+  r.pfadd("hll2", "d").or_panic
+  assert_eq 4_i64, r.pfcount("hll", "hll2").or_panic
+  r.pfmerge("hll3", "hll", "hll2").or_panic
+  assert_eq 4_i64, r.pfcount("hll3").or_panic
+  assert_eq 0_i64, r.publish("nobody", "hello").or_panic
+  assert_eq ["k", "v", 3_i64] of Value, r.eval("return {KEYS[1], ARGV[1], 3}", ["k"], ["v"]).or_panic
+  sha = r.script_load("return ARGV[1]").or_panic
+  assert_eq "x", r.evalsha(sha, args: ["x"]).or_panic
+  assert_eq [true, false], r.script_exists([sha, "0" * 40]).or_panic
+  r.script_flush.or_panic
+  missing = r.evalsha(sha)
+  assert missing.is_a?(CommandError), missing.inspect
+  assert_eq "NOSCRIPT", missing.as(CommandError).kind
+end
+
+test "streams" do
+  r = redis
+  id1 = r.xadd("st", {"a" => "1"}).or_panic.as(String)
+  id2 = r.xadd("st", {"b" => "2", "c" => "3"}, id: "*", maxlen: 1000).or_panic.as(String)
+  assert_nil r.xadd("nostream", {"a" => "1"}, nomkstream: true).or_panic
+  assert_eq 2_i64, r.xlen("st").or_panic
+  entries = r.xrange("st").or_panic
+  assert_eq [id1, id2], entries.map(&.id)
+  assert_eq({"b" => "2", "c" => "3"}, entries[1].fields)
+  assert_eq [id2], r.xrevrange("st", count: 1).or_panic.map(&.id)
+  read = r.xread({"st" => "0"}, count: 1).or_panic
+  assert_eq [id1], read["st"].map(&.id)
+  assert_eq({} of String => Array(StreamEntry), r.xread({"st" => "$"}, block_ms: 50).or_panic)
+  r.xgroup_create("st", "g", "0").or_panic
+  r.xgroup_create("st2", "g", mkstream: true).or_panic
+  got = r.xreadgroup("g", "alice", {"st" => ">"}).or_panic
+  assert_eq [id1, id2], got["st"].map(&.id)
+  assert_eq 1_i64, r.xack("st", "g", id1).or_panic
+  claimed = r.xautoclaim("st", "g", "bob", 0).or_panic
+  assert_eq [id2], claimed[1].map(&.id)
+  assert_eq "0-0", claimed[0]
+  assert_eq 1_i64, r.xgroup_delconsumer("st", "g", "bob").or_panic
+  r.xgroup_setid("st", "g", "0").or_panic
+  assert_eq true, r.xgroup_destroy("st", "g").or_panic
+  assert_eq 1_i64, r.xdel("st", id1).or_panic
+  r.xadd("st", {"d" => "4"}).or_panic
+  assert_eq 1_i64, r.xtrim("st", 1, approximate: false).or_panic
+end
+
+test "error replies" do
+  r = redis
+  r.set("s", "v").or_panic
+  wrong = r.lpush("s", "x")
+  assert wrong.is_a?(CommandError), wrong.inspect
+  if wrong.is_a?(CommandError)
+    assert_eq "WRONGTYPE", wrong.kind
+    assert_includes wrong.message, "wrong kind of value"
+  end
+  notint = r.incr("s")
+  assert_eq "ERR", notint.as(CommandError).kind
+  unknown = r.run(["NO_SUCH_COMMAND"])
+  assert unknown.is_a?(CommandError), unknown.inspect
+  # the connection is still in step
+  assert_eq "v", r.get("s").or_panic
+end
