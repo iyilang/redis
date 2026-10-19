@@ -1,0 +1,48 @@
+# Commands, a pipeline and a transaction, against `REDIS_URL` or
+# localhost: `iyi run examples/basic.iyi`.
+module examples/basic
+
+import redis
+import redis/errors::{Failure}
+
+def run : Nil | Failure
+  r = Redis.from_env!
+
+  r.set("greeting", "hello", ex: 60)!
+  puts r.get("greeting")! # => hello
+
+  r.del("visits")!
+  r.incr("visits")!
+  puts r.incrby("visits", 10)! # => 11
+
+  r.del("queue")!
+  r.rpush("queue", "a", "b", "c")!
+  puts r.lrange("queue", 0, -1)!.inspect # => ["a", "b", "c"]
+
+  r.hset("user:1", {"name" => "Ada", "lang" => "iyi"})!
+  puts r.hgetall("user:1")!.inspect # => {"name" => "Ada", "lang" => "iyi"}
+
+  # one round trip for all three
+  replies = r.pipeline do |pipe|
+    pipe.incr("visits")
+    pipe.get("greeting")
+    pipe.llen("queue")
+  end!
+  puts replies.inspect # => [12, "hello", 3]
+
+  # all or nothing
+  replies = r.multi do |txn|
+    txn.decrby("visits", 2)
+    txn.lpop("queue")
+  end!
+  puts replies.inspect # => [10, "a"]
+
+  r.del("greeting", "visits", "queue", "user:1")!
+  r.close
+  nil
+end
+
+case result = run
+in Nil     then puts "done"
+in Failure then puts "failed: #{result.message}"
+end

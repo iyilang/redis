@@ -1,0 +1,33 @@
+# A subscriber and a publisher in one program, against `REDIS_URL` or
+# localhost: `iyi run examples/pubsub.iyi`.
+module examples/pubsub
+
+import redis
+import redis/errors::{Failure}
+
+def run : Nil | Failure
+  r = Redis.from_env!
+  group do |g|
+    g.spawn do
+      # publish once the subscriber is listening
+      while r.publish("chat", "hello").or(0_i64) == 0
+        sleep(10)
+      end
+      r.publish("chat", "bye").or_panic
+      0
+    end
+
+    # a subscription has a connection of its own, closed when it ends
+    r.subscribe(["chat"]) do |message, subscription|
+      puts "#{message.channel}: #{message.payload}"
+      subscription.unsubscribe if message.payload == "bye"
+    end!
+  end
+  r.close
+  nil
+end
+
+case result = run
+in Nil     then puts "done"
+in Failure then puts "failed: #{result.message}"
+end
