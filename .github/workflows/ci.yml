@@ -32,10 +32,11 @@ jobs:
 
       - run: iyi version
 
-      # Over plain TCP: `iyi test` runs each case as a task, where a debug
-      # build's TLS handshake overruns the stack (iyilang/iyi#130).
+      # Each test file empties the same database, so run the files one at a
+      # time. Use plain TCP because debug TLS handshakes can overflow a task
+      # stack (iyilang/iyi#130).
       - name: Test
-        run: iyi test redis
+        run: iyi test -p 1 redis
 
       - name: Build the examples
         run: |

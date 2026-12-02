@@ -201,10 +201,11 @@ open the connections on the main fiber, until that is fixed.
 ## Development
 
 The tests need a server: `REDIS_TEST_URL`, or database 15 on localhost,
-which they empty.
+which they empty. Run one test file at a time because multiple files share
+and empty that database.
 
 ```sh
-iyi test redis
+iyi test -p 1 redis
 iyi fmt --check redis.iyi redis tools examples
 ```
 
