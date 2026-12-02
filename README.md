@@ -11,7 +11,7 @@ connection's (`ConnectionError`).
 
 ## Requirements
 
-iyi 0.18.0 or later. Tested against Redis 8.2 (Memurai 8.2 on Windows).
+iyi 0.22.0 or later. Tested against Redis 8.2 (Memurai 8.2 on Windows).
 
 ## Installation
 
