@@ -1,4 +1,5 @@
 # RESP read and written over memory, with no server.
+@[Unsafe("the in-memory transport copies RESP bytes through raw pointers")]
 module redis/stream_test
 
 import redis/errors::{CommandError, ConnectionError}

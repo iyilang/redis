@@ -2,6 +2,7 @@
 # arrays of bulk strings and reads replies as `Value`s.
 #
 # https://redis.io/docs/latest/develop/reference/protocol-spec/
+@[Unsafe("copies RESP bytes between Strings, Bytes and the socket and TLS transports through raw pointers (to_unsafe, copy_from)")]
 module redis/stream
 
 import std/text
