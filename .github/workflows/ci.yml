@@ -8,6 +8,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # No cloud trust found in this repository.
+    permissions:
+      contents: read
+      id-token: write
     services:
       redis:
         image: redis:8
@@ -31,13 +35,17 @@ jobs:
           echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
 
       - run: iyi version
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
 
       # Over plain TCP: `iyi test` runs each case as a task, where a debug
       # build's TLS handshake overruns the stack (iyilang/iyi#130).
+      # The external Redis service prevents recording without a state probe.
       - name: Test
+        shell: stoop sh {0}
         run: iyi test redis
 
       - name: Build the examples
+        shell: stoop sh {0}
         run: |
           for program in examples/*.iyi; do
             echo "building $program"
@@ -45,4 +53,5 @@ jobs:
           done
 
       - name: Check formatting
+        shell: stoop sh {0}
         run: iyi fmt --check redis.iyi redis tools examples
