@@ -36,6 +36,8 @@ jobs:
 
       - run: iyi version
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: ci
 
       # Over plain TCP: `iyi test` runs each case as a task, where a debug
       # build's TLS handshake overruns the stack (iyilang/iyi#130).
