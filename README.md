@@ -11,7 +11,7 @@ connection's (`ConnectionError`).
 
 ## Requirements
 
-iyi 0.18.0 or later. Tested against Redis 8.2 (Memurai 8.2 on Windows).
+iyi 0.22.0 or later. Tested against Redis 8.2 (Memurai 8.2 on Windows).
 
 ## Installation
 
@@ -201,10 +201,11 @@ open the connections on the main fiber, until that is fixed.
 ## Development
 
 The tests need a server: `REDIS_TEST_URL`, or database 15 on localhost,
-which they empty.
+which they empty. Run one test file at a time because multiple files share
+and empty that database.
 
 ```sh
-iyi test redis
+iyi test -p 1 redis
 iyi fmt --check redis.iyi redis tools examples
 ```
 

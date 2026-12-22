@@ -20,7 +20,7 @@ pub import redis/value
 
 import redis/errors::{Failure}
 
-pub VERSION = "0.1.0"
+pub VERSION = "0.1.1"
 
 # A pooled client of the server *url* names; see `Redis::Options::Options`
 # for what a URL may say.

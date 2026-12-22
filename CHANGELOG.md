@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1
+
+Fixes API documentation generation and consumer imports on iyi 0.22.0.
+
+- Replace raw pointer buffer handling in `redis/stream` and
+  `redis/stream_test` with safe `Bytes` slices and `IyiSocket` / `String`
+  `Bytes` APIs.
+- Import `std/float` in `redis/replies` so `Float64::INFINITY` resolves
+  when imported directly.
+- Require iyi 0.22.0 and run `iyi test -p 1 redis` in CI.
+
 ## 0.1.0
 
 - **First release: a Redis client written in iyi, after jgaskins/redis.**
