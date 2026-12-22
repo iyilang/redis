@@ -1,6 +1,7 @@
 # RESP read and written over memory, with no server.
 module redis/stream_test
 
+import std/slice::{Bytes}
 import redis/errors::{CommandError, ConnectionError}
 import redis/stream::{Stream, Transport}
 import redis/value::{Value}
@@ -17,18 +18,18 @@ class MemoryTransport < Transport
   def initialize(@input : String, @chunk : Int32 = 1 << 20)
   end
 
-  def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+  def read(buffer : Bytes) : Int32 | ConnectionError
     left = @input.bytesize - @pos
-    take = count
+    take = buffer.size
     take = left if take > left
     take = @chunk if take > @chunk
-    buffer.copy_from(@input.to_unsafe + @pos, take)
+    buffer[0, take].copy_from(Bytes.of(@input)[@pos, take])
     @pos += take
     take
   end
 
-  def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
-    @written += String.new(count) { |target| target.copy_from(buffer, count) }
+  def write(bytes : Bytes) : Nil | ConnectionError
+    @written += String.new(bytes)
     nil
   end
 

@@ -4,6 +4,7 @@
 # protocol.
 module redis/replies
 
+import std/float
 import std/text
 import redis/errors::{CommandError, ConnectionError, Failure}
 import redis/value::{Value, StreamEntry}

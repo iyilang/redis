@@ -14,12 +14,12 @@ import redis/value::{Value}
 # Where a stream's bytes come from and go to: a socket, a TLS session, or,
 # in a test, memory.
 pub abstract class Transport
-  # At most *count* bytes into *buffer*, at least one; 0 when the peer has
-  # closed its end.
-  abstract def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+  # Reads into *buffer*, at least one byte; 0 when the peer has closed its
+  # end.
+  abstract def read(buffer : Bytes) : Int32 | ConnectionError
 
-  # All *count* bytes at *buffer*.
-  abstract def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+  # Writes all of *bytes*.
+  abstract def write(bytes : Bytes) : Nil | ConnectionError
 
   abstract def close : Nil
 
@@ -37,18 +37,18 @@ pub class SocketTransport < Transport
   def initialize(@socket : IyiSocket)
   end
 
-  def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+  def read(buffer : Bytes) : Int32 | ConnectionError
     return ConnectionError.new("the connection is closed") if @socket.closed?
-    case n = @socket.read(buffer, count)
+    case n = @socket.read(buffer)
     in Int32       then n
     in SocketError then ConnectionError.new("cannot read from Redis: #{n.message}")
     in Cancelled   then ConnectionError.new("the read from Redis was cancelled")
     end
   end
 
-  def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+  def write(bytes : Bytes) : Nil | ConnectionError
     return ConnectionError.new("the connection is closed") if @socket.closed?
-    case n = @socket.write(buffer, count)
+    case n = @socket.write(bytes)
     in Int32       then nil
     in SocketError then ConnectionError.new("cannot write to Redis: #{n.message}")
     in Cancelled   then ConnectionError.new("the write to Redis was cancelled")
@@ -80,7 +80,7 @@ pub class TlsTransport < Transport
   def initialize(@tls : TlsClient)
   end
 
-  def read(buffer : Pointer(UInt8), count : Int32) : Int32 | ConnectionError
+  def read(buffer : Bytes) : Int32 | ConnectionError
     if @left_pos >= @left.bytesize
       return ConnectionError.new("the connection is closed") if @tls.closed?
       chunk = @tls.read
@@ -90,15 +90,15 @@ pub class TlsTransport < Transport
       @left_pos = 0
     end
     take = @left.bytesize - @left_pos
-    take = count if take > count
-    buffer.copy_from(@left.to_unsafe + @left_pos, take)
+    take = buffer.size if take > buffer.size
+    buffer[0, take].copy_from(Bytes.of(@left)[@left_pos, take])
     @left_pos += take
     take
   end
 
-  def write(buffer : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+  def write(bytes : Bytes) : Nil | ConnectionError
     return ConnectionError.new("the connection is closed") if @tls.closed?
-    sent = @tls.write(String.new(count) { |target| target.copy_from(buffer, count) })
+    sent = @tls.write(String.new(bytes))
     return ConnectionError.new("cannot write to Redis: #{sent.to_s}") if sent.is_a?(TlsError)
     nil
   end
@@ -172,7 +172,7 @@ pub class Stream
     write_header('*', command.size)
     command.each do |arg|
       write_header('$', arg.bytesize)
-      write(arg.to_unsafe, arg.bytesize)
+      write(Bytes.of(arg))
       write_crlf
     end
   end
@@ -202,7 +202,7 @@ pub class Stream
     size = @wlen
     @wbuf = @spare
     @wlen = 0
-    result = @transport.write(data.to_unsafe, size)
+    result = @transport.write(data[0, size])
     # a buffer grown for a large command is let go after its send
     @spare = data.size > BUFFER_SIZE ? Bytes.new(BUFFER_SIZE) : data
     @send_lock.put_now(nil)
@@ -215,7 +215,7 @@ pub class Stream
     reserve(digits.bytesize + 3)
     @wbuf[@wlen] = marker.ord.to_u8
     @wlen += 1
-    write(digits.to_unsafe, digits.bytesize)
+    write(Bytes.of(digits))
     write_crlf
   end
 
@@ -226,10 +226,10 @@ pub class Stream
     @wlen += 2
   end
 
-  private def write(source : Pointer(UInt8), count : Int32) : Nil
-    reserve(count)
-    (@wbuf.to_unsafe + @wlen).copy_from(source, count)
-    @wlen += count
+  private def write(source : Bytes) : Nil
+    reserve(source.size)
+    @wbuf[@wlen, source.size].copy_from(source)
+    @wlen += source.size
   end
 
   private def reserve(count : Int32) : Nil
@@ -239,7 +239,7 @@ pub class Stream
       size *= 2
     end
     bigger = Bytes.new(size)
-    bigger.to_unsafe.copy_from(@wbuf.to_unsafe, @wlen)
+    bigger[0, @wlen].copy_from(@wbuf[0, @wlen])
     @wbuf = bigger
   end
 
@@ -308,15 +308,15 @@ pub class Stream
     count = size.to_i32
     if @rlen - @rpos >= count
       # the common case: the whole string is in the buffer
-      text = String.new(count) { |target| target.copy_from(@rbuf.to_unsafe + @rpos, count) }
+      text = String.new(@rbuf[@rpos, count])
       @rpos += count
     else
       # Read into bytes the collector knows, then copy: a string being
       # made is not one yet, and a read through TLS allocates, so the
       # collector may run while it is being filled.
       bytes = Bytes.new(count)
-      read_fully(bytes.to_unsafe, count)!
-      text = String.new(count) { |target| target.copy_from(bytes.to_unsafe, count) }
+      read_fully(bytes)!
+      text = String.new(bytes)
     end
     expect_crlf!
     text
@@ -359,7 +359,7 @@ pub class Stream
     i = @rpos
     while i + 1 < @rlen
       if @rbuf[i] == 13_u8 && @rbuf[i + 1] == 10_u8
-        line = String.new(i - @rpos) { |target| target.copy_from(@rbuf.to_unsafe + @rpos, i - @rpos) }
+        line = String.new(@rbuf[@rpos, i - @rpos])
         @rpos = i + 2
         return line
       end
@@ -371,11 +371,11 @@ pub class Stream
       byte = read_byte!
       if byte == 10_u8 && size > 0 && @line[size - 1] == 13_u8
         size -= 1
-        return String.new(size) { |target| target.copy_from(@line.to_unsafe, size) }
+        return String.new(@line[0, size])
       end
       if size == @line.size
         bigger = Bytes.new(@line.size * 2)
-        bigger.to_unsafe.copy_from(@line.to_unsafe, size)
+        bigger[0, size].copy_from(@line[0, size])
         @line = bigger
       end
       @line[size] = byte
@@ -384,12 +384,13 @@ pub class Stream
     ""
   end
 
-  private def read_fully(target : Pointer(UInt8), count : Int32) : Nil | ConnectionError
+  private def read_fully(target : Bytes) : Nil | ConnectionError
     done = 0
+    count = target.size
     while done < count
       if @rpos == @rlen && count - done >= @rbuf.size
         # a big read goes straight to its target
-        n = @transport.read(target + done, count - done)!
+        n = @transport.read(target[done, count - done])!
         return ConnectionError.new("the server closed the connection") if n == 0
         done += n
         next
@@ -397,7 +398,7 @@ pub class Stream
       fill!
       take = @rlen - @rpos
       take = count - done if take > count - done
-      (target + done).copy_from(@rbuf.to_unsafe + @rpos, take)
+      target[done, take].copy_from(@rbuf[@rpos, take])
       @rpos += take
       done += take
     end
@@ -407,7 +408,7 @@ pub class Stream
   # At least one byte in the buffer; nothing when it holds some.
   private def fill : Nil | ConnectionError
     return nil if @rpos < @rlen
-    n = @transport.read(@rbuf.to_unsafe, @rbuf.size)!
+    n = @transport.read(@rbuf)!
     return ConnectionError.new("the server closed the connection") if n == 0
     @rpos = 0
     @rlen = n
